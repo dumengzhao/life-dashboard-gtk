@@ -282,6 +282,9 @@ pub fn draw(cr: &cairo::Context, w: i32, h: i32, st: &State, bd: &mut Backdrop) 
 
     cr.restore().ok();
 
+    // 天气特效（雨/雪）盖在最上层，但透明度很低，不影响阅读
+    st.effect.draw(cr, st.theme_dark);
+
     // 外边框：任一侧留白 > 20px 时显示
     let has_margin = g.rx > 20.0 || g.ry > 20.0 || (w as f64 - g.rx - g.rw) > 20.0 || (h as f64 - g.ry - g.rh) > 20.0;
     if has_margin {
