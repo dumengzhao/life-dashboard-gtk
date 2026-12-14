@@ -4,6 +4,7 @@ mod mqtt;
 mod render;
 mod settings;
 mod tray;
+mod update;
 mod weather;
 
 use gtk::prelude::*;
@@ -54,6 +55,10 @@ pub struct State {
     pub selected: Option<String>,
     pub selected_until: Instant,
     pub weather_err: bool,
+    pub upd_label: String,
+    pub upd_ready: bool,
+    pub upd_busy: bool,
+    pub upd_release: Option<update::Release>,
     pub needs_anim: bool,
     pub anim: f64,
     /// 天气/MQTT 等数据源配置（来自 ~/.config/life-panel/network.conf）
@@ -71,6 +76,8 @@ pub enum TrayCmd {
     ThemeDark,
     Refresh,
     Settings,
+    CheckUpdate,
+    InstallUpdate,
 }
 
 pub enum Msg {
@@ -81,6 +88,15 @@ pub enum Msg {
     Mqtt(mqtt::Event),
     Tray(TrayCmd),
     Config(config::NetCfg),
+    Update(UptEvent),
+}
+
+pub enum UptEvent {
+    /// Some = 有新版本；None = 已是最新
+    Found(Option<update::Release>),
+    Downloading,
+    Installed(std::path::PathBuf),
+    Failed(String),
 }
 
 fn theme_path() -> std::path::PathBuf {
@@ -179,6 +195,10 @@ fn make_state() -> State {
         selected: None,
         selected_until: Instant::now(),
         weather_err: false,
+        upd_label: "检查更新".into(),
+        upd_ready: false,
+        upd_busy: false,
+        upd_release: None,
         needs_anim: false,
         anim: 0.0,
         net: config::NetCfg::load(),
@@ -521,6 +541,23 @@ fn request_time_sync(tx: &glib::Sender<Msg>, busy: &Arc<AtomicBool>) {
     });
 }
 
+/// 只同步「检查更新」这一项的状态（避免把整份 TrayView 传进来）
+fn sync_tray_update(
+    handle: &Rc<OnceCell<ksni::blocking::Handle<tray::LifeTray>>>,
+    label: &str,
+    ready: bool,
+    busy: bool,
+) {
+    if let Some(h) = handle.get() {
+        let label = label.to_string();
+        h.update(|t| {
+            t.update_label = label.clone();
+            t.update_ready = ready;
+            t.update_busy = busy;
+        });
+    }
+}
+
 fn tick(
     st: &Rc<RefCell<State>>,
     area: &gtk::DrawingArea,
@@ -658,6 +695,7 @@ fn main() {
         return;
     }
 
+    eprintln!("[boot] life-panel {}", update::current_version());
     let st = Rc::new(RefCell::new(make_state()));
 
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
@@ -854,6 +892,19 @@ fn main() {
             glib::ControlFlow::Continue
         });
     }
+    // 更新检查：启动 30 秒后静默查一次，之后每 12 小时一次
+    {
+        let tx1 = tx.clone();
+        glib::timeout_add_local_once(Duration::from_secs(30), move || {
+            let _ = tx1.send(Msg::Tray(TrayCmd::CheckUpdate));
+        });
+        let tx2 = tx.clone();
+        glib::timeout_add_seconds_local(12 * 3600, move || {
+            let _ = tx2.send(Msg::Tray(TrayCmd::CheckUpdate));
+            glib::ControlFlow::Continue
+        });
+    }
+
     // 校时：启动后 1 秒对一次，之后每 30 分钟一次
     {
         let tx = tx.clone();
@@ -904,6 +955,36 @@ fn main() {
                     // 普通刷新失败：保留旧数据，只在界面上标记
                     s.weather_err = true;
                 }
+                Msg::Update(ev) => match ev {
+                    UptEvent::Found(Some(r)) => {
+                        eprintln!("[update] 发现新版本 {}", r.version);
+                        s.upd_label = format!("更新到 {}", r.version);
+                        s.upd_ready = true;
+                        s.upd_busy = false;
+                        s.upd_release = Some(r);
+                    }
+                    UptEvent::Found(None) => {
+                        s.upd_label = format!("已是最新 v{}", update::current_version());
+                        s.upd_ready = false;
+                        s.upd_busy = false;
+                        s.upd_release = None;
+                    }
+                    UptEvent::Downloading => {
+                        s.upd_label = "正在下载更新…".into();
+                        s.upd_busy = true;
+                    }
+                    UptEvent::Installed(path) => {
+                        s.upd_label = "更新完成，正在重启…".into();
+                        s.upd_busy = true;
+                        update::restart(&path);
+                    }
+                    UptEvent::Failed(e) => {
+                        eprintln!("[update] {e}");
+                        s.upd_label = "更新失败，点击重试".into();
+                        s.upd_ready = false;
+                        s.upd_busy = false;
+                    }
+                },
                 Msg::Offset(off) => {
                     s.offset_ms = off;
                 }
@@ -1001,14 +1082,48 @@ fn main() {
                     TrayCmd::Settings => {
                         want_settings = true;
                     }
+                    TrayCmd::CheckUpdate => {
+                        s.upd_label = "检查更新中…".into();
+                        s.upd_busy = true;
+                        let tx = tx4.clone();
+                        std::thread::spawn(move || {
+                            let ev = match update::latest_release() {
+                                Ok(r) => {
+                                    if update::is_newer(&r.version, &update::current_version()) {
+                                        UptEvent::Found(Some(r))
+                                    } else {
+                                        UptEvent::Found(None)
+                                    }
+                                }
+                                Err(e) => UptEvent::Failed(e),
+                            };
+                            let _ = tx.send(Msg::Update(ev));
+                        });
+                    }
+                    TrayCmd::InstallUpdate => {
+                        if let Some(rel) = s.upd_release.clone() {
+                            s.upd_label = "正在下载更新…".into();
+                            s.upd_busy = true;
+                            let tx = tx4.clone();
+                            std::thread::spawn(move || {
+                                let ev = match update::download_and_apply(&rel) {
+                                    Ok(p) => UptEvent::Installed(p),
+                                    Err(e) => UptEvent::Failed(e),
+                                };
+                                let _ = tx.send(Msg::Update(ev));
+                            });
+                        }
+                    }
                 },
             }
             let (dark, manual, startup_full) = (s.theme_dark, s.manual, s.startup_full);
+            let (upd_label, upd_ready, upd_busy) = (s.upd_label.clone(), s.upd_ready, s.upd_busy);
             drop(s);
             if want_settings {
                 open_settings(&window4, &fs4, &was4, &open4, &sui4);
             }
             sync_tray(&tray_h4, &tray_last4, dark, manual, fs4.get(), startup_full);
+            sync_tray_update(&tray_h4, &upd_label, upd_ready, upd_busy);
             area2.queue_draw();
             glib::ControlFlow::Continue
         });

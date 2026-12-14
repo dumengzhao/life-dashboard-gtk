@@ -13,6 +13,9 @@ pub struct LifeTray {
     pub manual: bool,
     pub fullscreen: bool,
     pub startup_full: bool,
+    pub update_label: String,
+    pub update_ready: bool,
+    pub update_busy: bool,
 }
 
 pub fn tray_icons(size: i32) -> Vec<Icon> {
@@ -116,6 +119,18 @@ impl Tray for LifeTray {
                 ..Default::default()
             }),
             MenuItem::Standard(StandardItem {
+                label: self.update_label.clone(),
+                enabled: !self.update_busy,
+                activate: Box::new(|t: &mut Self| {
+                    if t.update_ready {
+                        t.send(TrayCmd::InstallUpdate)
+                    } else {
+                        t.send(TrayCmd::CheckUpdate)
+                    }
+                }),
+                ..Default::default()
+            }),
+            MenuItem::Standard(StandardItem {
                 label: "设置…".into(),
                 activate: Box::new(|t: &mut Self| t.send(TrayCmd::Settings)),
                 ..Default::default()
@@ -144,6 +159,9 @@ pub fn spawn(
         manual,
         fullscreen,
         startup_full,
+        update_label: "检查更新".into(),
+        update_ready: false,
+        update_busy: false,
     };
     match tray.spawn() {
         Ok(h) => Some(h),
