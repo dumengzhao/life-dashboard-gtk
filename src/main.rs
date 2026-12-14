@@ -1018,10 +1018,13 @@ fn main() {
             match msg {
                 Msg::Weather(w) => {
                     // Some = 新数据；None = 配置变更后清空
-                    if let Some(ref wx) = w {
-                        if !s.effect_force {
-                            s.effect.set_kind(effect::Kind::from_weather(&wx.icon, &wx.text));
-                        }
+                    if !s.effect_force {
+                        // 天气被清空（配置删掉）时也要收起特效
+                        let kind = w
+                            .as_ref()
+                            .map(|wx| effect::Kind::from_weather(&wx.icon, &wx.text))
+                            .unwrap_or(effect::Kind::None);
+                        s.effect.set_kind(kind);
                     }
                     s.weather = w;
                     s.weather_err = false;

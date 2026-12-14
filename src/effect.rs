@@ -27,15 +27,6 @@ impl Kind {
             (false, false) => Kind::None,
         }
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Kind::None => "无",
-            Kind::Rain => "雨",
-            Kind::Snow => "雪",
-            Kind::Sleet => "雨夹雪",
-        }
-    }
 }
 
 fn rnd(seed: &mut u32) -> f64 {
