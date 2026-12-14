@@ -131,13 +131,13 @@ mqtt_topic=iot/dashboard/sensor/th
 
 ```bash
 ./packaging/build-appimage.sh   # → dist/LifeDashboard-x86_64.AppImage（约 2.4 MB）
-./packaging/build-deb.sh        # → dist/life-panel_0.1.0_amd64.deb（约 1.8 MB）
+./packaging/build-deb.sh        # → dist/life-panel_<版本>_amd64.deb（约 1.8 MB）
 ```
 
 **deb 安装**（Debian/Ubuntu）：
 
 ```bash
-sudo apt install ./life-panel_0.1.0_amd64.deb
+sudo apt install ./life-panel_*.deb
 systemctl --user enable --now life-panel   # 开机（登录）自启
 ```
 
