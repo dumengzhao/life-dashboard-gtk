@@ -544,16 +544,21 @@ fn request_time_sync(tx: &glib::Sender<Msg>, busy: &Arc<AtomicBool>) {
 /// 只同步「检查更新」这一项的状态（避免把整份 TrayView 传进来）
 fn sync_tray_update(
     handle: &Rc<OnceCell<ksni::blocking::Handle<tray::LifeTray>>>,
+    last: &Rc<RefCell<(String, bool, bool)>>,
     label: &str,
     ready: bool,
     busy: bool,
 ) {
+    let cur = (label.to_string(), ready, busy);
+    if *last.borrow() == cur {
+        return;
+    }
+    *last.borrow_mut() = cur.clone();
     if let Some(h) = handle.get() {
-        let label = label.to_string();
         h.update(|t| {
-            t.update_label = label.clone();
-            t.update_ready = ready;
-            t.update_busy = busy;
+            t.update_label = cur.0.clone();
+            t.update_ready = cur.1;
+            t.update_busy = cur.2;
         });
     }
 }
@@ -639,6 +644,11 @@ fn schedule_tick(
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // 只打印版本并退出：更新器的自检依赖这个路径（不连网、不开窗口）
+    if args.iter().any(|a| a == "--version") {
+        println!("life-panel {}", update::current_version());
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--dump-year") {
         let year = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(2026);
         dump_year(year);
@@ -790,6 +800,7 @@ fn main() {
     let bd = Rc::new(RefCell::new(bd0));
     let tray_h: Rc<OnceCell<ksni::blocking::Handle<tray::LifeTray>>> = Rc::new(OnceCell::new());
     let tray_last: Rc<Cell<(bool, bool, bool, bool)>> = Rc::new(Cell::new((false, false, false, false)));
+    let upd_last: Rc<RefCell<(String, bool, bool)>> = Rc::new(RefCell::new((String::new(), false, false)));
 
     // ---- 绘制 ----
     {
@@ -939,6 +950,7 @@ fn main() {
         let sui4 = sui.clone();
         let was4 = was_full.clone();
         let open4 = settings_open.clone();
+        let upd_last4 = upd_last.clone();
         let gen4 = mqtt_gen.clone();
         let busy4 = weather_busy.clone();
         let genw4 = weather_gen.clone();
@@ -1101,7 +1113,15 @@ fn main() {
                         });
                     }
                     TrayCmd::InstallUpdate => {
-                        if let Some(rel) = s.upd_release.clone() {
+                        if s.upd_busy {
+                            return glib::ControlFlow::Continue;
+                        }
+                        if update::appimage_path().is_none() {
+                            s.upd_label = "deb 安装请用 apt 升级".into();
+                            s.upd_ready = false;
+                            s.upd_busy = false;
+                            s.upd_release = None;
+                        } else if let Some(rel) = s.upd_release.clone() {
                             s.upd_label = "正在下载更新…".into();
                             s.upd_busy = true;
                             let tx = tx4.clone();
@@ -1123,7 +1143,7 @@ fn main() {
                 open_settings(&window4, &fs4, &was4, &open4, &sui4);
             }
             sync_tray(&tray_h4, &tray_last4, dark, manual, fs4.get(), startup_full);
-            sync_tray_update(&tray_h4, &upd_label, upd_ready, upd_busy);
+            sync_tray_update(&tray_h4, &upd_last4, &upd_label, upd_ready, upd_busy);
             area2.queue_draw();
             glib::ControlFlow::Continue
         });
