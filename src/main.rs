@@ -1,5 +1,6 @@
 mod calendar;
 mod config;
+mod effect;
 mod mqtt;
 mod render;
 mod settings;
@@ -59,6 +60,10 @@ pub struct State {
     pub upd_ready: bool,
     pub upd_busy: bool,
     pub upd_release: Option<update::Release>,
+    /// 全屏雨雪特效（按当前天气自动启用）
+    pub effect: effect::Effect,
+    /// 由 --effect 强制指定时，忽略天气自动切换
+    pub effect_force: bool,
     pub needs_anim: bool,
     pub anim: f64,
     /// 天气/MQTT 等数据源配置（来自 ~/.config/life-panel/network.conf）
@@ -199,6 +204,8 @@ fn make_state() -> State {
         upd_ready: false,
         upd_busy: false,
         upd_release: None,
+        effect: effect::Effect::new(),
+        effect_force: false,
         needs_anim: false,
         anim: 0.0,
         net: config::NetCfg::load(),
@@ -269,6 +276,14 @@ fn shot(path: &str, w: i32, h: i32, dark: bool, with_data: bool) {
     let mut st = make_state();
     st.theme_dark = dark;
     eprintln!("[shot] state ok");
+    if let Some(k) = effect_arg(&std::env::args().collect::<Vec<_>>()) {
+        st.effect.set_kind(k);
+        st.effect.set_size(w as f64, h as f64);
+        // 用多个小步推进（单步 1.5s 会把所有粒子一次性推到底部并反弹到屏幕外）
+        for _ in 0..30 {
+            st.effect.update(0.05);
+        }
+    }
     if std::env::args().any(|a| a == "--fixture") {
         st.weather = Some(fixture_weather());
         st.indoor_temp = Some("22°".into());
@@ -449,6 +464,17 @@ fn open_settings(
         was_full.set(true);
     }
     sui.show(&config::NetCfg::load());
+}
+
+/// 解析 --effect rain|snow|sleet
+fn effect_arg(args: &[String]) -> Option<effect::Kind> {
+    let i = args.iter().position(|a| a == "--effect")?;
+    Some(match args.get(i + 1)?.as_str() {
+        "rain" => effect::Kind::Rain,
+        "snow" => effect::Kind::Snow,
+        "sleet" => effect::Kind::Sleet,
+        _ => effect::Kind::None,
+    })
 }
 
 fn mqtt_cfg(n: &config::NetCfg) -> mqtt::Cfg {
@@ -733,6 +759,12 @@ fn main() {
 
     eprintln!("[boot] life-panel {}", update::current_version());
     let st = Rc::new(RefCell::new(make_state()));
+    // 强制天气特效（测试/截图用）：--effect rain|snow|sleet
+    if let Some(kind) = effect_arg(&args) {
+        let mut s = st.borrow_mut();
+        s.effect.set_kind(kind);
+        s.effect_force = true;
+    }
 
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
     window.set_title("Life Dashboard");
@@ -986,6 +1018,14 @@ fn main() {
             match msg {
                 Msg::Weather(w) => {
                     // Some = 新数据；None = 配置变更后清空
+                    if !s.effect_force {
+                        // 天气被清空（配置删掉）时也要收起特效
+                        let kind = w
+                            .as_ref()
+                            .map(|wx| effect::Kind::from_weather(&wx.icon, &wx.text))
+                            .unwrap_or(effect::Kind::None);
+                        s.effect.set_kind(kind);
+                    }
                     s.weather = w;
                     s.weather_err = false;
                 }
@@ -1196,19 +1236,30 @@ fn main() {
         let st = st.clone();
         let area = area.clone();
         glib::timeout_add_local(Duration::from_millis(66), move || {
-            let need = {
+            let mode = {
                 let mut s = st.borrow_mut();
-                if s.needs_anim && area.is_mapped() {
+                if !area.is_mapped() {
+                    0
+                } else if s.effect.kind != effect::Kind::None {
+                    let a = area.allocation();
+                    s.effect.set_size(a.width() as f64, a.height() as f64);
+                    s.effect.update(0.066);
+                    1
+                } else if s.needs_anim {
                     s.anim += 0.066;
-                    true
+                    2
                 } else {
-                    false
+                    0
                 }
             };
-            if need {
-                let a = area.allocation();
-                let g = render::geometry(a.width(), a.height());
-                area.queue_draw_area(g.rx as i32, g.ry as i32, (39.9 * g.u) as i32 + 2, g.rh as i32);
+            match mode {
+                1 => area.queue_draw(),
+                2 => {
+                    let a = area.allocation();
+                    let g = render::geometry(a.width(), a.height());
+                    area.queue_draw_area(g.rx as i32, g.ry as i32, (39.9 * g.u) as i32 + 2, g.rh as i32);
+                }
+                _ => {}
             }
             glib::ControlFlow::Continue
         });
