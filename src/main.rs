@@ -645,6 +645,32 @@ fn schedule_tick(
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     // 只打印版本并退出：更新器的自检依赖这个路径（不连网、不开窗口）
+    // 命令行直接检查并更新（便于脚本化与测试）
+    if args.iter().any(|a| a == "--check-update") {
+        let cur = update::current_version();
+        println!("当前版本 {cur}");
+        match update::latest_release() {
+            Ok(rel) => {
+                if !update::is_newer(&rel.version, &cur) {
+                    println!("已是最新（{}）", rel.version);
+                    return;
+                }
+                println!("发现 {}（{} 字节），开始下载", rel.version, rel.size);
+                match update::download_and_apply(&rel) {
+                    Ok(p) => println!("更新完成：{}", p.display()),
+                    Err(e) => {
+                        eprintln!("更新失败：{e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("检查失败：{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--version") {
         println!("life-panel {}", update::current_version());
         return;

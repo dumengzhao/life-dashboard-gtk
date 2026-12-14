@@ -51,6 +51,11 @@ cargo build --release
 | `--shot out.png W H [--dark] [--nodata] [--fixture]` | 离屏渲染一帧（`--fixture` 注入示例天气，截图用） |
 | `--settings` | 启动即打开数据源设置窗口 |
 | `--mqtt` | 只跑 MQTT 60 秒，打印事件（`MQTT_DEBUG=1` 打印原始帧） |
+| `--check-update` | 命令行检查并安装更新（脚本/测试用） |
+| `--version` | 打印版本号后退出 |
+
+> 发布源默认是 GitHub Releases；设 `LIFE_UPDATE_BASE`（如 `https://你的镜像`）可指向自建镜像，
+> 目录结构需保持 `/releases/latest` 与 `/releases/download/<tag>/LifeDashboard-x86_64.AppImage`。
 
 ## 常驻与开机自启
 

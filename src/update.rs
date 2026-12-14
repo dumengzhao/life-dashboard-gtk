@@ -6,6 +6,16 @@ const REPO: &str = "dumengzhao/life-dashboard-gtk";
 const APPIMAGE_NAME: &str = "LifeDashboard-x86_64.AppImage";
 const UA: &str = "life-panel-updater";
 
+/// 发布源根地址；LIFE_UPDATE_BASE 可覆盖（本地镜像、自建 CDN、自动化测试）
+fn base() -> String {
+    std::env::var("LIFE_UPDATE_BASE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("https://github.com/{REPO}"))
+        .trim_end_matches('/')
+        .to_string()
+}
+
 #[derive(Clone)]
 pub struct Release {
     pub version: String,
@@ -46,7 +56,7 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 pub fn latest_release() -> Result<Release, String> {
     // 刻意不走 api.github.com：匿名额度只有 60 次/小时，共享出口 IP 很容易被限流。
     // GitHub 的 /releases/latest 会 302 到 /releases/tag/<tag>，跟随重定向即可拿到版本号。
-    let url = format!("https://github.com/{REPO}/releases/latest");
+    let url = format!("{}/releases/latest", base());
     let resp = ureq::get(&url)
         .set("User-Agent", UA)
         .timeout(std::time::Duration::from_secs(20))
@@ -59,7 +69,7 @@ pub fn latest_release() -> Result<Release, String> {
         .map(|s| s.split(['?', '#']).next().unwrap_or(s).trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("无法从 {final_url} 解析版本号"))?;
-    let asset = format!("https://github.com/{REPO}/releases/download/{tag}/{APPIMAGE_NAME}");
+    let asset = format!("{}/releases/download/{tag}/{APPIMAGE_NAME}", base());
 
     // 用 HEAD 拿真实大小（跟随重定向到资产存储），用于下载后的完整性检查
     let size = ureq::head(&asset)
