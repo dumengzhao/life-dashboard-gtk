@@ -1,0 +1,58 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build + clippy + smoke + AppImage
+    # 用 22.04 构建：产物要求 GLIBC ≤ 2.35，可跑在 Ubuntu 22.04+ / Debian 12 / RHEL 9
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 安装 GTK3 / Pango / Cairo / 字体
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-dev libgdk-pixbuf-2.0-dev libpango1.0-dev libcairo2-dev \
+            libfontconfig1-dev pkg-config fonts-noto-cjk
+
+      # 工具链由 rust-toolchain.toml 固定（runner 上的 rustup 会自动安装）
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # 换命名空间：避免复用 24.04 上编译的 target（跨 glibc 复用会 can't find crate）
+          shared-key: gtk-panel-2204
+
+      - name: cargo build (release)
+        run: cargo build --release --locked
+
+      - name: cargo clippy
+        run: cargo clippy --release --locked -- -D warnings
+
+      - name: 冒烟：离屏渲染一帧
+        run: |
+          ./target/release/life-panel --shot /tmp/shot.png 800 450
+          test -s /tmp/shot.png
+
+      - name: 冒烟：数据自检
+        run: ./target/release/life-panel --dump | head -5
+
+      - name: 构建 AppImage
+        run: ./packaging/build-appimage.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: LifeDashboard-x86_64.AppImage
+          path: dist/LifeDashboard-x86_64.AppImage
+          if-no-files-found: error

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Life Dashboard
+Comment=登录后自动全屏启动面板（把 Exec 改成 AppImage 的实际路径）
+Exec=%h/.local/bin/LifeDashboard-x86_64.AppImage --full
+Icon=life-panel
+Terminal=false
+X-GNOME-Autostart-enabled=true

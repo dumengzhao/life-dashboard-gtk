@@ -1,0 +1,1057 @@
+mod calendar;
+mod config;
+mod mqtt;
+mod render;
+mod settings;
+mod tray;
+mod weather;
+
+use gtk::prelude::*;
+use gtk::{gdk, gdk_pixbuf, gio, glib};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use render::Backdrop;
+
+const ICON_JSON: &str = include_str!("../assets/qweather-icons.json");
+
+fn load_bg() -> Option<gdk_pixbuf::Pixbuf> {
+    // 优先本机自定义背景（私人图片不随仓库分发）
+    let bg_path = config::background_path();
+    if bg_path.exists() {
+        if let Ok(data) = std::fs::read(&bg_path) {
+            let bytes = glib::Bytes::from_owned(data);
+            let stream = gio::MemoryInputStream::from_bytes(&bytes);
+            if let Ok(pb) = gdk_pixbuf::Pixbuf::from_stream(&stream, gio::Cancellable::NONE) {
+                return Some(pb);
+            }
+            eprintln!("[bg] 自定义背景无法解析，改用内置背景: {}", bg_path.display());
+        }
+    }
+    let bytes = glib::Bytes::from_static(include_bytes!("../assets/bg-blur.jpg"));
+    let stream = gio::MemoryInputStream::from_bytes(&bytes);
+    gdk_pixbuf::Pixbuf::from_stream(&stream, gio::Cancellable::NONE).ok()
+}
+
+pub struct State {
+    pub theme_dark: bool,
+    pub startup_full: bool,
+    pub manual: bool,
+    pub prev_auto: i8,
+    pub offset_ms: i64,
+    pub clock: String,
+    pub month: calendar::Month,
+    pub weather: Option<weather::Weather>,
+    pub icons: HashMap<String, u32>,
+    pub indoor_temp: Option<String>,
+    pub indoor_hum: Option<String>,
+    pub indoor_seen: bool,
+    pub mqtt_down: bool,
+    pub selected: Option<String>,
+    pub selected_until: Instant,
+    pub weather_err: bool,
+    pub needs_anim: bool,
+    pub anim: f64,
+    /// 天气/MQTT 等数据源配置（来自 ~/.config/life-panel/network.conf）
+    pub net: config::NetCfg,
+}
+
+#[derive(Clone, Copy)]
+pub enum TrayCmd {
+    Quit,
+    Show,
+    ToggleFullscreen,
+    ToggleStartupFull,
+    ThemeAuto,
+    ThemeLight,
+    ThemeDark,
+    Refresh,
+    Settings,
+}
+
+pub enum Msg {
+    Weather(Option<weather::Weather>),
+    /// 刷新失败但保留旧数据（仅在界面上标一下）
+    WeatherErr,
+    Offset(i64),
+    Mqtt(mqtt::Event),
+    Tray(TrayCmd),
+    Config(config::NetCfg),
+}
+
+fn theme_path() -> std::path::PathBuf {
+    let mut p = glib::user_config_dir();
+    p.push("life-panel");
+    let _ = std::fs::create_dir_all(&p);
+    p.push("theme");
+    p
+}
+
+fn startup_pref_path() -> std::path::PathBuf {
+    let mut p = glib::user_config_dir();
+    p.push("life-panel");
+    let _ = std::fs::create_dir_all(&p);
+    p.push("startup_full");
+    p
+}
+
+/// 启动时是否全屏；没有配置文件时按面板用途默认 true
+fn load_startup_full() -> Option<bool> {
+    std::fs::read_to_string(startup_pref_path())
+        .ok()
+        .map(|s| s.trim() == "1")
+}
+
+fn save_startup_full(on: bool) {
+    let _ = std::fs::write(startup_pref_path(), if on { "1" } else { "0" });
+}
+
+fn load_theme() -> Option<(bool, bool)> {
+    let s = std::fs::read_to_string(theme_path()).ok()?;
+    let mut it = s.split_whitespace();
+    let mode: u8 = it.next()?.parse().ok()?;
+    let manual: u8 = it.next()?.parse().ok()?;
+    Some((mode == 1, manual == 1))
+}
+
+fn save_theme(dark: bool, manual: bool) {
+    let _ = std::fs::write(theme_path(), format!("{} {}", dark as u8, manual as u8));
+}
+
+/// fontconfig 里是否已索引该文件（注意 fc-match 对带连字符的家族名不可靠，用 fc-list :file= 判断）
+fn font_installed(path: &std::path::Path) -> bool {
+    std::process::Command::new("fc-list")
+        .arg(format!(":file={}", path.display()))
+        .arg("family")
+        .output()
+        .map(|o| !o.stdout.is_empty())
+        .unwrap_or(false)
+}
+
+fn install_icons_font() {
+    let dir = glib::user_data_dir().join("fonts");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("qweather-icons.ttf");
+    if !path.exists() {
+        let _ = std::fs::write(&path, include_bytes!("../assets/qweather-icons.ttf"));
+    }
+    // 文件在但 fontconfig 缓存被清过时也要重建，否则图标会变成豆腐块
+    if !font_installed(&path) {
+        let _ = std::process::Command::new("fc-cache").arg("-f").arg(&dir).output();
+    }
+}
+
+fn now_local(offset_ms: i64) -> glib::DateTime {
+    let secs = (weather::now_ms() + offset_ms) / 1000;
+    glib::DateTime::from_unix_local(secs).unwrap_or_else(|_| glib::DateTime::now_local().unwrap())
+}
+
+fn make_state() -> State {
+    let icons: HashMap<String, u32> = serde_json::from_str(ICON_JSON).unwrap_or_default();
+    let now = glib::DateTime::now_local().unwrap();
+    let (y, m, d, hh) = (now.year(), now.month(), now.day_of_month(), now.hour());
+    let auto_dark = !(6..20).contains(&hh);
+    let (mut dark, manual) = match load_theme() {
+        Some((m0, man)) => (m0, man),
+        None => (auto_dark, false),
+    };
+    if !manual {
+        dark = auto_dark;
+    }
+    State {
+        theme_dark: dark,
+        startup_full: load_startup_full().unwrap_or(true),
+        manual,
+        prev_auto: if auto_dark { 1 } else { 0 },
+        offset_ms: 0,
+        clock: format!("{:02}:{:02}:{:02}", hh, now.minute(), now.second()),
+        month: calendar::build(y, m, d),
+        weather: None,
+        icons,
+        indoor_temp: None,
+        indoor_hum: None,
+        indoor_seen: false,
+        mqtt_down: false,
+        selected: None,
+        selected_until: Instant::now(),
+        weather_err: false,
+        needs_anim: false,
+        anim: 0.0,
+        net: config::NetCfg::load(),
+    }
+}
+
+/// 造一份示例天气数据：文档截图用，避免把真实城市/天气写进仓库
+fn fixture_weather() -> weather::Weather {
+    let days = [
+        ("周日", "12-14", "100", "100", "晴", "晴", "1", "9"),
+        ("周一", "12-15", "101", "101", "多云", "多云", "2", "10"),
+        ("周二", "12-16", "305", "305", "小雨", "小雨", "3", "8"),
+        ("周三", "12-17", "400", "400", "小雪", "小雪", "-1", "4"),
+        ("周四", "12-18", "104", "104", "阴", "阴", "0", "6"),
+        ("周五", "12-19", "102", "102", "少云", "少云", "2", "11"),
+        ("周六", "12-20", "100", "100", "晴", "晴", "3", "12"),
+    ];
+    let hours = [
+        ("13H", "6", "100", "晴"),
+        ("14H", "7", "100", "晴"),
+        ("15H", "8", "101", "多云"),
+        ("16H", "8", "101", "多云"),
+        ("17H", "7", "104", "阴"),
+        ("18H", "6", "104", "阴"),
+        ("19H", "5", "305", "小雨"),
+        ("20H", "4", "305", "小雨"),
+        ("21H", "4", "400", "小雪"),
+        ("22H", "3", "400", "小雪"),
+        ("23H", "2", "150", "晴"),
+        ("0H", "2", "150", "晴"),
+    ];
+    weather::Weather {
+        city: "示例城市 · 示例区".into(),
+        update: "12:00".into(),
+        temp: "8".into(),
+        text: "晴".into(),
+        icon: "100".into(),
+        min: "1".into(),
+        max: "9".into(),
+        daily: days
+            .iter()
+            .map(|(w, d, id_, in_, td, tn, tmin, tmax)| weather::Day {
+                week: w.to_string(),
+                date: d.to_string(),
+                icon_day: id_.to_string(),
+                icon_night: in_.to_string(),
+                text_day: td.to_string(),
+                text_night: tn.to_string(),
+                tmin: tmin.to_string(),
+                tmax: tmax.to_string(),
+            })
+            .collect(),
+        hourly: hours
+            .iter()
+            .map(|(h, t, i, txt)| weather::Hour {
+                hour: h.to_string(),
+                temp: t.to_string(),
+                icon: i.to_string(),
+                text: txt.to_string(),
+            })
+            .collect(),
+    }
+}
+
+/// 离屏渲染一帧到 PNG，用于校对布局
+fn shot(path: &str, w: i32, h: i32, dark: bool, with_data: bool) {
+    install_icons_font();
+    let mut st = make_state();
+    st.theme_dark = dark;
+    eprintln!("[shot] state ok");
+    if std::env::args().any(|a| a == "--fixture") {
+        st.weather = Some(fixture_weather());
+        st.indoor_temp = Some("22°".into());
+        st.indoor_hum = Some("45%".into());
+        st.indoor_seen = true;
+    } else if with_data {
+        st.weather = weather::fetch_weather(&st.net.weather_url);
+        eprintln!("[shot] weather ok");
+        st.indoor_temp = Some("22°".into());
+        st.indoor_hum = Some("45%".into());
+        st.indoor_seen = true;
+    }
+    eprintln!("[shot] begin render");
+    let surf = gtk::cairo::ImageSurface::create(gtk::cairo::Format::Rgb24, w, h).unwrap();
+    let cr = gtk::cairo::Context::new(&surf).unwrap();
+    let mut bd = Backdrop::new();
+    bd.set_source(load_bg());
+    render::draw(&cr, w, h, &st, &mut bd);
+    drop(cr);
+    eprintln!("[shot] render done");
+    let mut f = std::fs::File::create(path).unwrap();
+    surf.write_to_png(&mut f).unwrap();
+    println!("wrote {path} {w}x{h} dark={dark}");
+}
+
+fn dump_year(year: i32) {
+    let mut months = serde_json::Map::new();
+    for m in 1..=12 {
+        let month = calendar::build(year, m, 15);
+        let cells: Vec<serde_json::Value> = month
+            .cells
+            .iter()
+            .filter(|c| c.in_month)
+            .map(|c| serde_json::json!({ "key": c.key, "accent": c.accent, "lunar": c.lunar }))
+            .collect();
+        months.insert(m.to_string(), serde_json::Value::Array(cells));
+    }
+    println!("{}", serde_json::to_string(&serde_json::json!({ "year": year, "months": months })).unwrap());
+}
+
+fn dump_json() {
+    let now = glib::DateTime::now_local().unwrap();
+    let (y, m, d) = (now.year(), now.month(), now.day_of_month());
+    let month = calendar::build(y, m, d);
+    let cells: Vec<serde_json::Value> = month
+        .cells
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "key": c.key,
+                "day": c.day,
+                "in_month": c.in_month,
+                "today": c.is_today,
+                "accent": c.accent,
+                "lunar": c.lunar,
+            })
+        })
+        .collect();
+
+    let weather = match weather::fetch_weather(&config::NetCfg::load().weather_url) {
+        Some(w) => serde_json::json!({
+            "city": w.city,
+            "update": if w.update.is_empty() { String::new() } else { format!("更新于{}", w.update) },
+            "temp": if w.temp.is_empty() { "--°".to_string() } else { format!("{}°", w.temp) },
+            "text": w.text,
+            "icon": w.icon,
+            "minmax": if w.min.is_empty() { String::new() } else { format!("最低{}°  最高{}°", w.min, w.max) },
+            "daily": w.daily.iter().map(|x| vec![
+                x.week.clone(), x.date.clone(), x.icon(), x.text(),
+                format!("{}° - {}°", x.tmin, x.tmax),
+            ]).collect::<Vec<_>>(),
+            "hourly": w.hourly.iter().map(|x| vec![
+                x.hour.clone(), x.temp.clone(), x.icon.clone(), x.text.clone(),
+            ]).collect::<Vec<_>>(),
+        }),
+        None => serde_json::Value::Null,
+    };
+
+    let out = serde_json::json!({
+        "cells": cells,
+        "today_info": month.today_info,
+        "center_month": month.month,
+        "zodiac_current": month.zodiac_current,
+        "weather": weather,
+    });
+    println!("{}", serde_json::to_string(&out).unwrap());
+}
+
+fn dump() {
+    let now = glib::DateTime::now_local().unwrap();
+    let (y, m, d) = (now.year(), now.month(), now.day_of_month());
+    let month = calendar::build(y, m, d);
+    println!("cells={} month={} zodiac_current={}", month.cells.len(), month.month, month.zodiac_current);
+    for r in 0..6 {
+        let mut line = String::new();
+        for c in 0..7 {
+            let cell = &month.cells[r * 7 + c];
+            line.push_str(&format!(
+                "{:>3}[{}]{}",
+                cell.day,
+                if cell.lunar.chars().count() > 8 {
+                    cell.lunar.chars().take(8).collect::<String>()
+                } else {
+                    cell.lunar.clone()
+                },
+                if cell.is_today { "*" } else if cell.accent { "#" } else { " " }
+            ));
+            line.push(' ');
+        }
+        println!("{line}");
+    }
+    println!("today_info: {}", month.today_info);
+    match weather::fetch_weather(&config::NetCfg::load().weather_url) {
+        Some(w) => {
+            println!("weather: {} {}° {} icon={} {}~{} update={}",
+                w.city, w.temp, w.text, w.icon, w.min, w.max, w.update);
+            println!("daily({}): {:?}", w.daily.len(), w.daily.iter().take(3).map(|d| format!("{} {} {}~{} {}", d.week, d.date, d.tmin, d.tmax, d.text())).collect::<Vec<_>>());
+            println!("hourly({}): {:?}", w.hourly.len(), w.hourly.iter().take(3).map(|h| format!("{} {}° {}", h.hour, h.temp, h.text)).collect::<Vec<_>>());
+        }
+        None => println!("weather: fetch failed"),
+    }
+    println!("time offset: {:?} ms", weather::sync_time());
+}
+
+/// 把当前 主题/全屏 状态推给托盘（菜单里的勾选与文案跟着变）
+fn sync_tray(
+    handle: &Rc<OnceCell<ksni::blocking::Handle<tray::LifeTray>>>,
+    last: &Rc<Cell<(bool, bool, bool, bool)>>,
+    dark: bool,
+    manual: bool,
+    fullscreen: bool,
+    startup_full: bool,
+) {
+    let cur = (dark, manual, fullscreen, startup_full);
+    if last.get() == cur {
+        return;
+    }
+    last.set(cur);
+    if let Some(h) = handle.get() {
+        h.update(|t| {
+            t.dark = dark;
+            t.manual = manual;
+            t.fullscreen = fullscreen;
+            t.startup_full = startup_full;
+        });
+    }
+}
+
+/// 进入全屏（全屏时系统不显示标题栏）
+fn enter_fullscreen(win: &gtk::Window, fs: &Cell<bool>) {
+    if std::env::var_os("LIFE_DEBUG").is_some() {
+        eprintln!("[fullscreen] enter");
+    }
+    win.fullscreen();
+    fs.set(true);
+}
+
+/// 退出全屏 -> 普通窗口。
+/// Wayland 下客户端不能指定窗口位置，unfullscreen 会还原「全屏前的几何」；
+/// 启动时我们故意延后 300ms 才进全屏，那时窗口已被 WM 摆到屏幕中间，
+/// 所以这里能还原成一个位置正常的窗口（而不是 (0,0) 被顶栏压住）。
+fn exit_to_window(win: &gtk::Window, fs: &Cell<bool>) {
+    win.unfullscreen();
+    fs.set(false);
+}
+
+/// 打开设置窗口：必要时先退出全屏，避免被全屏面板遮挡
+fn open_settings(
+    win: &gtk::Window,
+    fs: &Rc<Cell<bool>>,
+    was_full: &Rc<Cell<bool>>,
+    settings_open: &Rc<Cell<bool>>,
+    sui: &settings::SettingsUi,
+) {
+    settings_open.set(true);
+    if fs.get() {
+        exit_to_window(win, fs);
+        was_full.set(true);
+    }
+    sui.show(&config::NetCfg::load());
+}
+
+fn mqtt_cfg(n: &config::NetCfg) -> mqtt::Cfg {
+    let topic = if n.mqtt_topic.trim().is_empty() {
+        "iot/dashboard/sensor/th".to_string()
+    } else {
+        n.mqtt_topic.trim().to_string()
+    };
+    mqtt::Cfg {
+        url: n.mqtt_url.trim().to_string(),
+        user: n.mqtt_user.trim().to_string(),
+        pass: n.mqtt_pass.clone(),
+        topic,
+    }
+}
+
+/// 拉一次天气：起一个短命线程做 HTTP，结果回主循环；正在拉时直接跳过
+/// busy 的 RAII 释放：线程结束后解除占位，但只在「自己仍是当前代际」时清，
+/// 避免旧线程退出时把新请求的占位一起清掉（那会让请求并发跑起来）
+struct BusyGuard {
+    busy: Arc<AtomicBool>,
+    gen: Arc<std::sync::atomic::AtomicU64>,
+    my: u64,
+}
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        if self.gen.load(Ordering::SeqCst) == self.my {
+            self.busy.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+fn request_weather(
+    tx: &glib::Sender<Msg>,
+    busy: &Arc<AtomicBool>,
+    gen: &Arc<std::sync::atomic::AtomicU64>,
+    url: String,
+    force: bool,
+    clear_on_fail: bool,
+) {
+    // force = 配置变更/手动刷新：即使上一次还在飞也要重来，旧结果按代际丢弃
+    if !force && busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    busy.store(true, Ordering::SeqCst);
+    let my = gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let tx = tx.clone();
+    let busy = busy.clone();
+    let gen = gen.clone();
+    std::thread::spawn(move || {
+        let _guard = BusyGuard {
+            busy: busy.clone(),
+            gen: gen.clone(),
+            my,
+        };
+        let w = weather::fetch_weather(&url);
+        if gen.load(Ordering::SeqCst) != my {
+            return;
+        }
+        match w {
+            Some(d) => {
+                let _ = tx.send(Msg::Weather(Some(d)));
+            }
+            // 配置变更导致的失败：清空旧数据；普通刷新失败：保留旧数据并标记
+            None => {
+                if clear_on_fail {
+                    let _ = tx.send(Msg::Weather(None));
+                } else {
+                    let _ = tx.send(Msg::WeatherErr);
+                }
+            }
+        }
+    });
+}
+
+/// 校时一次（HTTP SNTP）：同样只用一个短命线程
+fn request_time_sync(tx: &glib::Sender<Msg>, busy: &Arc<AtomicBool>) {
+    if busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let tx = tx.clone();
+    let busy = busy.clone();
+    std::thread::spawn(move || {
+        let off = weather::sync_time();
+        busy.store(false, Ordering::SeqCst);
+        if let Some(ms) = off {
+            eprintln!("[time] 校时完成 offset={}ms", ms);
+            let _ = tx.send(Msg::Offset(ms));
+        }
+    });
+}
+
+fn tick(
+    st: &Rc<RefCell<State>>,
+    area: &gtk::DrawingArea,
+    tray_h: &Rc<OnceCell<ksni::blocking::Handle<tray::LifeTray>>>,
+    tray_last: &Rc<Cell<(bool, bool, bool, bool)>>,
+    fs: &Rc<Cell<bool>>,
+) {
+    let mut s = st.borrow_mut();
+    let dt = now_local(s.offset_ms);
+    let (y, mo, d) = (dt.year(), dt.month(), dt.day_of_month());
+    let (hh, mi, ss) = (dt.hour(), dt.minute(), dt.second());
+    s.clock = format!("{:02}:{:02}:{:02}", hh, mi, ss);
+
+    // 跨天重建日历（每天只做一次）
+    if hh == 0 && mi == 0 && ss == 0 {
+        s.month = calendar::build(y, mo, d);
+    }
+
+    // 主题：6:00-20:00 亮色
+    let desired: i8 = if (6..20).contains(&hh) { 0 } else { 1 };
+    let want_dark = desired == 1;
+    if !s.manual {
+        if s.theme_dark != want_dark {
+            s.theme_dark = want_dark;
+            save_theme(want_dark, false);
+        }
+    } else if desired != s.prev_auto {
+        s.manual = false;
+        s.theme_dark = want_dark;
+        save_theme(want_dark, false);
+    }
+    s.prev_auto = desired;
+
+    if s.selected.is_some() && Instant::now() >= s.selected_until {
+        s.selected = None;
+    }
+
+    // 是否有超宽文字需要滚动（决定动画定时器是否干活）
+    let alloc = area.allocation();
+    let g = render::geometry(alloc.width(), alloc.height());
+    s.needs_anim = render::needs_anim(&g, &s);
+
+    let (dark, manual, startup_full) = (s.theme_dark, s.manual, s.startup_full);
+    let needs_anim = s.needs_anim;
+    drop(s);
+    if std::env::var_os("LIFE_DEBUG").is_some() {
+        let a = area.allocation();
+        eprintln!(
+            "[dbg] mapped={} visible={} alloc={}x{} fs={} anim={}",
+            area.is_mapped(),
+            area.is_visible(),
+            a.width(),
+            a.height(),
+            fs.get(),
+            needs_anim
+        );
+    }
+    sync_tray(tray_h, tray_last, dark, manual, fs.get(), startup_full);
+    if area.is_mapped() {
+        area.queue_draw();
+    }
+}
+
+/// 每次都按「距下一个整秒还有多少毫秒」重新排程，避免累积漂移
+fn schedule_tick(
+    st: Rc<RefCell<State>>,
+    area: gtk::DrawingArea,
+    tray_h: Rc<OnceCell<ksni::blocking::Handle<tray::LifeTray>>>,
+    tray_last: Rc<Cell<(bool, bool, bool, bool)>>,
+    fs: Rc<Cell<bool>>,
+) {
+    let delay = (1000 - weather::now_ms() % 1000).clamp(1, 1000) as u64;
+    glib::timeout_add_local(Duration::from_millis(delay), move || {
+        tick(&st, &area, &tray_h, &tray_last, &fs);
+        schedule_tick(st.clone(), area.clone(), tray_h.clone(), tray_last.clone(), fs.clone());
+        glib::ControlFlow::Break
+    });
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--dump-year") {
+        let year = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(2026);
+        dump_year(year);
+        return;
+    }
+    if args.iter().any(|a| a == "--dump-json") {
+        dump_json();
+        return;
+    }
+    if args.iter().any(|a| a == "--dump") {
+        dump();
+        return;
+    }
+    if args.iter().any(|a| a == "--mqtt") {
+        #[allow(deprecated)] // glib 的 async-channel 迁移会引入额外依赖，这里保持同步 channel
+        #[allow(deprecated)]
+    let (tx, rx) = glib::MainContext::channel::<Msg>(glib::Priority::default());
+        mqtt::spawn(
+            mqtt_cfg(&config::NetCfg::load()),
+            Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            1,
+            move |ev| {
+                let _ = tx.send(Msg::Mqtt(ev));
+            },
+        );
+        let ml = glib::MainLoop::new(None, false);
+        let ml2 = ml.clone();
+        rx.attach(None, move |msg| {
+            match msg {
+                Msg::Mqtt(mqtt::Event::Data { temp, hum }) => eprintln!("[msg] data temp={:?} hum={:?}", temp, hum),
+                Msg::Mqtt(mqtt::Event::Status(s)) => eprintln!("[msg] status={}", s),
+                _ => {}
+            }
+            glib::ControlFlow::Continue
+        });
+        glib::timeout_add_seconds_local(60, move || {
+            ml2.quit();
+            glib::ControlFlow::Break
+        });
+        ml.run();
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--shot") {
+        let path = args.get(i + 1).cloned().unwrap_or_else(|| "/tmp/shot.png".into());
+        let w = args.get(i + 2).and_then(|s| s.parse().ok()).unwrap_or(1600);
+        let h = args.get(i + 3).and_then(|s| s.parse().ok()).unwrap_or(900);
+        let dark = args.iter().any(|a| a == "--dark");
+        shot(&path, w, h, dark, !args.iter().any(|a| a == "--nodata"));
+        return;
+    }
+    install_icons_font();
+    if gtk::init().is_err() {
+        eprintln!("gtk init failed");
+        return;
+    }
+
+    let st = Rc::new(RefCell::new(make_state()));
+
+    let window = gtk::Window::new(gtk::WindowType::Toplevel);
+    window.set_title("Life Dashboard");
+    window.set_default_size(1600, 900);
+    // 托盘可用时，关窗 = 收进托盘（进程继续跑）；没有托盘才真正退出
+    let tray_ok = Rc::new(Cell::new(false));
+    {
+        let tray_ok2 = tray_ok.clone();
+        window.connect_delete_event(move |w, _| {
+            if tray_ok2.get() {
+                w.hide();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+    }
+    window.connect_destroy(|_| {
+        if std::env::var_os("INVOCATION_ID").is_some() {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", "life-panel"])
+                .spawn();
+        }
+        gtk::main_quit();
+    });
+
+    let area = gtk::DrawingArea::new();
+    area.set_can_focus(true);
+    area.add_events(gdk::EventMask::BUTTON_PRESS_MASK | gdk::EventMask::KEY_PRESS_MASK);
+
+    // 数据通道要早于设置浮层建立（保存回调需要发送 Msg::Config）
+    #[allow(deprecated)] // glib 的 async-channel 迁移会引入额外依赖，这里保持同步 channel
+    let (tx, rx) = glib::MainContext::channel::<Msg>(glib::Priority::default());
+
+    window.add(&area);
+
+    let start_full = if args.iter().any(|a| a == "--windowed") {
+        false
+    } else if args.iter().any(|a| a == "--full") {
+        true
+    } else {
+        load_startup_full().unwrap_or(true)
+    };
+    let fs = Rc::new(Cell::new(start_full));
+
+    // 设置 = 独立顶层窗口（无 parent / 非模态）。打开前若面板是全屏，先退出全屏，
+    // 否则设置窗口可能被全屏面板盖住；关闭时再恢复。
+    let was_full = Rc::new(Cell::new(false));
+    let settings_open = Rc::new(Cell::new(false));
+    let sui = {
+        let tx_s = tx.clone();
+        let win_p = window.clone();
+        let fs_p = fs.clone();
+        let was_p = was_full.clone();
+        let open_p = settings_open.clone();
+        settings::SettingsUi::new(
+            move |cfg| {
+                let _ = tx_s.send(Msg::Config(cfg));
+            },
+            move || {
+                open_p.set(false);
+                if was_p.replace(false) && !fs_p.get() {
+                    enter_fullscreen(&win_p, &fs_p);
+                }
+            },
+        )
+    };
+    window.show_all();
+
+    // --settings：启动即打开数据源设置（首次配置或排查时用）
+    let start_with_settings = args.iter().any(|a| a == "--settings");
+    if start_with_settings {
+        open_settings(&window, &fs, &was_full, &settings_open, &sui);
+    }
+
+    // 延后进全屏：让窗口管理器先记住正常几何；若设置窗口开着则不抢焦点
+    if start_full && !start_with_settings {
+        let w = window.clone();
+        let fs0 = fs.clone();
+        let open0 = settings_open.clone();
+        glib::timeout_add_local_once(Duration::from_millis(300), move || {
+            // fs 的初值就是 start_full，这里不能再用 !fs 判断，否则永远不会真的进全屏
+            if !open0.get() {
+                enter_fullscreen(&w, &fs0);
+            }
+        });
+    }
+
+    let mut bd0 = Backdrop::new();
+    bd0.set_source(load_bg());
+    let bd = Rc::new(RefCell::new(bd0));
+    let tray_h: Rc<OnceCell<ksni::blocking::Handle<tray::LifeTray>>> = Rc::new(OnceCell::new());
+    let tray_last: Rc<Cell<(bool, bool, bool, bool)>> = Rc::new(Cell::new((false, false, false, false)));
+
+    // ---- 绘制 ----
+    {
+        let st = st.clone();
+        let bd = bd.clone();
+        area.connect_draw(move |area, cr| {
+            let alloc = area.allocation();
+            let guard = st.borrow_mut();
+            let mut b = bd.borrow_mut();
+            render::draw(cr, alloc.width(), alloc.height(), &guard, &mut b);
+            glib::Propagation::Proceed
+        });
+    }
+
+    // ---- 输入 ----
+    {
+        let st = st.clone();
+        let window2 = window.clone();
+        let fs = fs.clone();
+        area.connect_button_press_event(move |area, ev| {
+            let (x, y) = ev.position();
+            let alloc = area.allocation();
+            let (w, h) = (alloc.width(), alloc.height());
+            let g = render::geometry(w, h);
+
+            // 左上角 20x20 隐形热区：手动切换昼夜
+            if x < 20.0 && y < 20.0 {
+                let mut s = st.borrow_mut();
+                s.theme_dark = !s.theme_dark;
+                s.manual = true;
+                let dark = s.theme_dark;
+                save_theme(dark, true);
+                area.queue_draw();
+                return glib::Propagation::Stop;
+            }
+
+            // 时钟区域点击：全屏切换
+            if x >= g.rx && x <= g.rx + 39.9 * g.u && y >= g.ry && y <= g.ry + 23.0 * g.v {
+                if fs.get() {
+                    exit_to_window(&window2, &fs);
+                } else {
+                    enter_fullscreen(&window2, &fs);
+                }
+                return glib::Propagation::Stop;
+            }
+
+            // 日历格子点击：选中高亮 30s
+            let hit = render::cell_at(&g, x, y, &st.borrow());
+            if let Some(key) = hit {
+                let mut s = st.borrow_mut();
+                s.selected = Some(key);
+                s.selected_until = Instant::now() + Duration::from_secs(30);
+                area.queue_draw();
+            }
+            glib::Propagation::Proceed
+        });
+    }
+
+    // ESC 退出全屏 / F11 切换
+    {
+        let window3 = window.clone();
+        let fs3 = fs.clone();
+        window.connect_key_press_event(move |_, ev| {
+            if let Some(k) = ev.keyval().name().map(|n| n.to_string()) {
+                if k == "Escape" && fs3.get() {
+                    exit_to_window(&window3, &fs3);
+                } else if k == "F11" {
+                    if fs3.get() {
+                        exit_to_window(&window3, &fs3);
+                    } else {
+                        enter_fullscreen(&window3, &fs3);
+                    }
+                }
+            }
+            glib::Propagation::Proceed
+        });
+    }
+
+    // ---- 数据线程 ----
+
+    // 天气：启动时拉一次，之后每 5 分钟一次（地址每次从配置读，设置页改完立即生效）
+    let weather_busy = Arc::new(AtomicBool::new(false));
+    let weather_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    {
+        let tx1 = tx.clone();
+        let b1 = weather_busy.clone();
+        let g1 = weather_gen.clone();
+        let st1 = st.clone();
+        glib::timeout_add_local_once(Duration::from_secs(1), move || {
+            let url = st1.borrow().net.weather_url.clone();
+            request_weather(&tx1, &b1, &g1, url, false, false);
+        });
+        let tx2 = tx.clone();
+        let b2 = weather_busy.clone();
+        let g2 = weather_gen.clone();
+        let st2 = st.clone();
+        glib::timeout_add_seconds_local(300, move || {
+            let url = st2.borrow().net.weather_url.clone();
+            request_weather(&tx2, &b2, &g2, url, false, false);
+            glib::ControlFlow::Continue
+        });
+    }
+    // 校时：启动后 1 秒对一次，之后每 30 分钟一次
+    {
+        let tx = tx.clone();
+        let busy = Arc::new(AtomicBool::new(false));
+        let tx1 = tx.clone();
+        let b1 = busy.clone();
+        glib::timeout_add_local_once(Duration::from_secs(1), move || request_time_sync(&tx1, &b1));
+        let tx2 = tx.clone();
+        let b2 = busy.clone();
+        glib::timeout_add_seconds_local(1800, move || {
+            request_time_sync(&tx2, &b2);
+            glib::ControlFlow::Continue
+        });
+    }
+    let mqtt_gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    {
+        let tx = tx.clone();
+        let cfg = mqtt_cfg(&st.borrow().net);
+        mqtt::spawn(cfg, mqtt_gen.clone(), 1, move |ev| {
+            let _ = tx.send(Msg::Mqtt(ev));
+        });
+    }
+
+    {
+        let st = st.clone();
+        let area2 = area.clone();
+        let window4 = window.clone();
+        let fs4 = fs.clone();
+        let tray_h4 = tray_h.clone();
+        let tray_last4 = tray_last.clone();
+        let tx4 = tx.clone();
+        let sui4 = sui.clone();
+        let was4 = was_full.clone();
+        let open4 = settings_open.clone();
+        let gen4 = mqtt_gen.clone();
+        let busy4 = weather_busy.clone();
+        let genw4 = weather_gen.clone();
+        rx.attach(None, move |msg| {
+            let mut s = st.borrow_mut();
+            let mut want_settings = false;
+            match msg {
+                Msg::Weather(w) => {
+                    // Some = 新数据；None = 配置变更后清空
+                    s.weather = w;
+                    s.weather_err = false;
+                }
+                Msg::WeatherErr => {
+                    // 普通刷新失败：保留旧数据，只在界面上标记
+                    s.weather_err = true;
+                }
+                Msg::Offset(off) => {
+                    s.offset_ms = off;
+                }
+                Msg::Mqtt(ev) => match ev {
+                    mqtt::Event::Data { temp, hum } => {
+                        if let Some(t) = temp {
+                            s.indoor_temp = Some(format!("{}°", t));
+                        }
+                        if let Some(h) = hum {
+                            s.indoor_hum = Some(format!("{}%", h));
+                        }
+                        s.indoor_seen = true;
+                        s.mqtt_down = false;
+                    }
+                    mqtt::Event::Status(ok) => {
+                        eprintln!("[mqtt] status connected={}", ok);
+                        s.mqtt_down = !ok;
+                    }
+                },
+                Msg::Config(cfg) => {
+                    s.net = cfg;
+                    s.indoor_temp = None;
+                    s.indoor_hum = None;
+                    s.indoor_seen = false;
+                    let gen = gen4.fetch_add(1, Ordering::SeqCst) + 1;
+                    let tx = tx4.clone();
+                    mqtt::spawn(mqtt_cfg(&s.net), gen4.clone(), gen, move |ev| {
+                        let _ = tx.send(Msg::Mqtt(ev));
+                    });
+                    let url = s.net.weather_url.clone();
+                    s.weather = None;
+                    s.weather_err = false;
+                    request_weather(&tx4, &busy4, &genw4, url, true, true);
+                }
+                Msg::Tray(cmd) => match cmd {
+                    TrayCmd::Quit => {
+                        // 由 systemd 托管时交给 systemd 停（否则 Restart=always 会立刻拉起）
+                        if std::env::var_os("INVOCATION_ID").is_some() {
+                            let _ = std::process::Command::new("systemctl")
+                                .args(["--user", "stop", "life-panel"])
+                                .spawn();
+                        } else {
+                            gtk::main_quit();
+                        }
+                    }
+                    TrayCmd::Show => {
+                        window4.present();
+                        if fs4.get() {
+                            window4.fullscreen();
+                        }
+                    }
+                    TrayCmd::ToggleFullscreen => {
+                        if fs4.get() {
+                            exit_to_window(&window4, &fs4);
+                        } else {
+                            enter_fullscreen(&window4, &fs4);
+                        }
+                    }
+                    TrayCmd::ToggleStartupFull => {
+                        s.startup_full = !s.startup_full;
+                        save_startup_full(s.startup_full);
+                        let on = s.startup_full;
+                        if on != fs4.get() {
+                            if on {
+                                enter_fullscreen(&window4, &fs4);
+                            } else {
+                                exit_to_window(&window4, &fs4);
+                            }
+                        }
+                    }
+                    TrayCmd::ThemeAuto => {
+                        let hh = now_local(s.offset_ms).hour();
+                        s.manual = false;
+                        s.theme_dark = !(6..20).contains(&hh);
+                        save_theme(s.theme_dark, false);
+                    }
+                    TrayCmd::ThemeLight => {
+                        s.manual = true;
+                        s.theme_dark = false;
+                        save_theme(false, true);
+                    }
+                    TrayCmd::ThemeDark => {
+                        s.manual = true;
+                        s.theme_dark = true;
+                        save_theme(true, true);
+                    }
+                    TrayCmd::Refresh => {
+                        let url = s.net.weather_url.clone();
+                        if url.trim().is_empty() {
+                            want_settings = true;
+                        } else {
+                            request_weather(&tx4, &busy4, &genw4, url, true, false);
+                        }
+                    }
+                    TrayCmd::Settings => {
+                        want_settings = true;
+                    }
+                },
+            }
+            let (dark, manual, startup_full) = (s.theme_dark, s.manual, s.startup_full);
+            drop(s);
+            if want_settings {
+                open_settings(&window4, &fs4, &was4, &open4, &sui4);
+            }
+            sync_tray(&tray_h4, &tray_last4, dark, manual, fs4.get(), startup_full);
+            area2.queue_draw();
+            glib::ControlFlow::Continue
+        });
+    }
+
+    // ---- 托盘（--no-tray 可关掉，省 ~20 MB） ----
+    if !args.iter().any(|a| a == "--no-tray") {
+        let (dark, manual, startup_full) = {
+            let s = st.borrow();
+            (s.theme_dark, s.manual, s.startup_full)
+        };
+        if let Some(h) = tray::spawn(tx.clone(), dark, manual, fs.get(), startup_full) {
+            tray_ok.set(true);
+            let _ = tray_h.set(h);
+            tray_last.set((dark, manual, fs.get(), startup_full));
+        }
+    }
+
+    // ---- 时钟：对齐到整秒后每秒一次 ----
+    schedule_tick(st.clone(), area.clone(), tray_h.clone(), tray_last.clone(), fs.clone());
+
+    // ---- 动画（仅滚动文字时重绘） ----
+    {
+        let st = st.clone();
+        let area = area.clone();
+        glib::timeout_add_local(Duration::from_millis(66), move || {
+            let need = {
+                let mut s = st.borrow_mut();
+                if s.needs_anim && area.is_mapped() {
+                    s.anim += 0.066;
+                    true
+                } else {
+                    false
+                }
+            };
+            if need {
+                let a = area.allocation();
+                let g = render::geometry(a.width(), a.height());
+                area.queue_draw_area(g.rx as i32, g.ry as i32, (39.9 * g.u) as i32 + 2, g.rh as i32);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    gtk::main();
+}

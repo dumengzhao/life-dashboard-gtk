@@ -1,0 +1,17 @@
+[Unit]
+Description=Life Dashboard 面板（GTK3 原生版）
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/LifeTauriWebApp/gtk-panel
+# 免安装版：直接跑 AppImage（同一条命令也可换回 target/release/life-panel）
+# 是否全屏由 ~/.config/life-panel/startup_full 决定（托盘「启动时全屏」可切换）
+ExecStart=%h/projects/LifeTauriWebApp/gtk-panel/dist/LifeDashboard-x86_64.AppImage
+# 常驻面板：异常退出（含 panic=abort）自动拉起
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

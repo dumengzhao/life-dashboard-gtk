@@ -1,0 +1,4 @@
+[toolchain]
+# 与本地验证一致的版本，避免 CI 上新版 clippy 新增 lint 导致 -D warnings 失败
+channel = "1.97.1"
+components = ["clippy", "rustfmt"]

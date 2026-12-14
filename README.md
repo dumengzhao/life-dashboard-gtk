@@ -1,0 +1,187 @@
+# Life Dashboard · GTK3 原生面板
+
+Linux 桌面常驻信息面板：时钟、农历节气节日、月历、天气、7 日预报、12 小时走势、室内温湿度、十二生肖。
+用 **GTK3 + Cairo 原生绘制**，常驻内存约 **45 MB**、空闲 CPU 约 **5%**，无浏览器引擎、无前端构建。
+
+## 截图
+
+| 暗色 | 亮色 |
+| --- | --- |
+| ![dark](docs/screenshot-dark.jpg) | ![light](docs/screenshot-light.jpg) |
+
+> 截图里的城市与天气是示例数据（`--fixture`），仓库不含真实位置与接口地址。
+
+## 功能
+
+| 区域 | 内容 |
+| --- | --- |
+| 左栏 40% | 实时时钟（服务器校时）、今日信息（公历/农历/干支/生肖）、含农历与节日的月历（今日红框、周末节假日蓝字、点击选中 30 s） |
+| 右栏 60% | 天气卡片（城市、更新时间、实时温度、描述、图标、最低/最高、室内温湿度）、7 日预报、12 小时温度走势、十二生肖高亮 |
+| 全局 | 16:9 内容区自适应 + 圆角外边框；昼夜主题（6:00–20:00 亮色）；点击左上角 20×20 热区手动切换 |
+| 托盘 | 显示面板 / 全屏切换 / 启动时全屏 / 主题三选一 / 立即刷新 / 设置 / 退出 |
+| 常驻 | systemd 用户服务，登录即启动；关窗收进托盘；崩溃 3 秒内自动拉起 |
+
+## 技术栈
+
+| 项 | 选型 |
+| --- | --- |
+| 窗口 / 排版 | gtk-rs 0.18（GTK3）、Cairo 自绘、Pango 排版 |
+| 农历 / 节气 / 节日 | `tyme4rs 1.5.1`（6tail 的 Tyme 系列，含干支、生肖、法定假日） |
+| HTTP | `ureq`（天气接口 + HTTP 兜底校时） |
+| MQTT | `tungstenite`（WSS）+ 手写 MQTT 3.1.1 报文 |
+| 托盘 | `ksni 0.3`（纯 Rust StatusNotifierItem） |
+| 资源 | 模糊背景、图标字体、图标码表全部 `include_bytes!` 编进二进制，无外部文件依赖 |
+
+## 快速开始
+
+```bash
+cargo build --release
+./run.sh            # 1600x900 窗口
+./run.sh --full     # 全屏
+```
+
+命令行参数：
+
+| 参数 | 作用 |
+| --- | --- |
+| `--full` / `--windowed` | 强制全屏 / 强制窗口（覆盖启动配置） |
+| `--no-tray` | 不启动托盘（省约 20 MB，此时关窗即退出） |
+| `--dump` / `--dump-json` / `--dump-year YYYY` | 打印日历与天气数据，不建窗口 |
+| `--shot out.png W H [--dark] [--nodata] [--fixture]` | 离屏渲染一帧（`--fixture` 注入示例天气，截图用） |
+| `--settings` | 启动即打开数据源设置窗口 |
+| `--mqtt` | 只跑 MQTT 60 秒，打印事件（`MQTT_DEBUG=1` 打印原始帧） |
+
+## 常驻与开机自启
+
+`life-panel.service` 是 systemd **用户**服务，`enable` 到 `graphical-session.target`，登录即启动：
+
+```bash
+cp life-panel.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now life-panel
+
+systemctl --user status life-panel      # 状态
+systemctl --user restart life-panel     # 改完代码后重启
+systemctl --user stop life-panel        # 停止
+journalctl --user -u life-panel -f      # 看日志
+```
+
+- `Restart=always` + `RestartSec=3`：进程崩溃/被杀 3 秒内自动拉起（实测 `kill -9` 后 < 6 s 恢复）
+- **关窗 = 收进托盘**（进程继续跑）；托盘「显示面板」或单击图标叫回
+- **真正退出**：托盘「退出面板」，或 `systemctl --user stop life-panel`
+- 是否全屏由 `~/.config/life-panel/startup_full` 决定（托盘「启动时全屏」可切换，立即生效且下次启动沿用）
+
+## 配置文件与状态
+
+| 路径 | 内容 |
+| --- | --- |
+| `~/.config/life-panel/theme` | `<0/1 暗色> <0/1 手动>`，如 `0 0` |
+| `~/.config/life-panel/startup_full` | `1` / `0`，启动是否全屏（默认 `1`） |
+| `~/.local/share/fonts/qweather-icons.ttf` | 首次运行写入，并自动 `fc-cache`（用 `fc-list :file=` 检查索引，缓存丢了会重建） |
+| `~/.config/life-panel/network.conf` | 数据源配置（见下节），权限 600 |
+| `~/.config/life-panel/background.jpg` | 可选：自定义背景图；不存在时用内置的中性渐变背景 |
+
+### 数据源配置
+
+天气接口与 MQTT 的地址/凭据**不在源码和二进制里**，只存在于本机配置；任一为空则对应功能自动关闭（界面显示 `--°`）。
+
+```ini
+# ~/.config/life-panel/network.conf   chmod 600
+weather_url=https://<你的服务器>/api/<天气接口>?<查询参数>
+mqtt_url=wss://<你的服务器>/mqtt
+mqtt_user=<只读账号>
+mqtt_pass=<口令>
+mqtt_topic=iot/dashboard/sensor/th
+```
+
+配置方式二选一：
+
+- 托盘菜单 →「设置…」→ 打开**独立的设置窗口**（无 parent、非模态，可单独移动/最小化，不受面板遮挡影响）
+- 打开设置时若面板处于全屏，会先退出全屏（避免被全屏面板盖住），关闭设置后自动恢复全屏
+- 支持「显示密码」，保存即生效（天气立即重拉、MQTT 自动重连）；Esc / 返回 / 关闭按钮都是收起窗口
+- 命令行 `./life-panel --settings` 启动即打开该窗口；也可以手工编辑上面的文件（**手工编辑后需重启**，或在设置窗口里保存一次）
+
+保存时会原子写入并设成 600 权限；修改后无需重启进程。
+
+## 定时任务与校时
+
+时钟显示 = **本地时钟 + 服务器偏移**，不直接信任本机时间。
+
+| 任务 | 周期 | 实现 |
+| --- | --- | --- |
+| 校时 | 启动后 1 s 一次，之后每 **30 分钟** | glib 定时器 + 一次性短线程（UDP 一次往返） |
+| 天气刷新 | 启动后 1 s 一次，之后每 5 分钟 | glib 定时器 + 一次性短线程 |
+| 时钟重绘 | 对齐整秒，每秒 | 自排程 glib 定时器 |
+| 滚动文字 | 15 fps，仅当存在超宽文字 | `needs_anim` 状态位由每秒 tick 计算 |
+
+没有常驻 sleep 线程（实测进程 11 个线程，全部是 GTK / D-Bus 自身线程）。
+
+### 时间源（国内优先）
+
+| 顺序 | 源 | 协议 | 说明 |
+| --- | --- | --- | --- |
+| 1 | `ntp.aliyun.com` / `cn.pool.ntp.org` / `ntp.ntsc.ac.cn` | NTP（UDP 123，纯 std 实现） | 逐个探测取 RTT 最小；某源 RTT < 60 ms 提前结束 |
+| 2 | `f.m.suning.com/api/ct.do` | HTTPS JSON | NTP 全失败时兜底 |
+| 3 | `time.akamai.com` | HTTPS | 最后兜底 |
+| — | 全部失败 | — | 退回本机时钟并打印告警 |
+
+实测 `ntp.aliyun.com` RTT 33–46 ms，offset 约 20–35 ms，启动后约 1 秒完成。
+
+## 打包
+
+```bash
+./packaging/build-appimage.sh
+# → dist/LifeDashboard-x86_64.AppImage（约 2.5 MB）
+```
+
+- 依赖系统 GTK3 / Pango / Cairo / gdk-pixbuf / fontconfig（GNOME、KDE、Xfce 桌面自带）；ISO 里不含这些库，所以只有 2.5 MB
+- 图标字体与背景已编进二进制；首次运行自动安装字体
+- Ubuntu 22.04+ 若提示无法挂载，安装 `libfuse2`，或用 `APPIMAGE_EXTRACT_AND_RUN=1` 运行
+- GitHub Release 里也上传了同一个 AppImage
+
+## 性能
+
+| 项 | 值 |
+| --- | --- |
+| PSS / RSS | 45 MB / 88 MB（16:9 全屏，亮色背景图） |
+| 空闲 CPU | 约 5% |
+| 二进制约 | 4.9 MB |
+| AppImage | 2.5 MB |
+
+月历内容（月份大数字、表头、42 格日期与边框）在「月份变化 / 选中格变化 / 窗口尺寸变化」时才重绘，
+结果缓存为一张 ARGB surface；滚动动画每帧只重画那几格溢出文字。HiDPI 下自动跳过缓存直接绘制。
+
+> CPU 那 5% 基本都花在「8 格超宽节日名的 15 fps 横向跑马灯」上。若不需要滚动，把溢出文字改成省略号
+> 可降到 1% 以下，代价是超长文字被截断而不是滚动。
+
+## 已知限制
+
+1. **滚动文字**：超宽节日名 18 px/s 横向滚动；静态截图里是滚动中的一帧（被裁切属正常）。
+2. **持久化**：所有状态都在 `~/.config/life-panel/` 下的文件里。
+3. **字体**：使用系统的 Noto Sans CJK SC，未安装汉字字体时会出现方框。
+4. **窗口位置**：Wayland 下客户端不能指定窗口位置，启动全屏延后 300 ms 让窗口管理器先记住正常几何；退出全屏即普通窗口。
+5. **依赖**：需要系统 GTK3 运行库；AppImage 挂载需要 libfuse2。
+6. **节假日数据**：来自 `tyme4rs 1.5.1`（已含 2027 年安排），随依赖升级更新。
+
+## 目录结构
+
+```
+├── src/
+│   ├── main.rs       窗口、输入、定时器、消息循环、systemd/主题/全屏状态
+│   ├── render.rs     Cairo 绘制（比例坐标、日历静态层缓存）
+│   ├── calendar.rs   月历模型（tyme4rs + 补充节日表）
+│   ├── weather.rs    天气接口、HTTP 校时、NTP 校时
+│   ├── mqtt.rs       最小 MQTT 3.1.1 over WSS
+│   └── tray.rs       StatusNotifierItem 托盘与菜单
+├── assets/           模糊背景、应用图标、和风图标字体与码表
+├── docs/             截图
+├── packaging/        AppImage 打包脚本、.desktop 自启模板
+├── life-panel.service
+└── run.sh
+```
+
+## 素材与授权
+
+- `assets/qweather-icons.ttf` 来自和风天气图标字体，对外分发前请自行确认其许可。
+- `assets/bg-blur.jpg` 是预生成的模糊背景；`assets/icon.png` 为本项目绘制。
+- 仓库当前未声明 LICENSE（私有），如需开源请补充。
