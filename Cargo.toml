@@ -3,6 +3,9 @@ name = "life-panel"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license = "MIT"
+description = "GTK3 原生桌面信息面板：时钟 / 农历 / 日历 / 天气 / 室内温湿度"
+repository = "https://github.com/dumengzhao/life-dashboard-gtk"
 
 [dependencies]
 gtk = "0.18"

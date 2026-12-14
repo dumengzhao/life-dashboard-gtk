@@ -47,6 +47,7 @@ cat > "$APP/usr/share/metainfo/life-panel.appdata.xml" <<EOF
   <name>Life Dashboard</name>
   <summary>时钟 / 农历 / 天气 / 温湿度桌面面板</summary>
   <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
   <description>
     <p>常驻桌面的信息面板：实时时钟、农历节气节日、月历、当前天气、7 日预报、12 小时走势、室内温湿度与十二生肖。</p>
   </description>

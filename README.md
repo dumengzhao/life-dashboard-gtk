@@ -184,4 +184,4 @@ mqtt_topic=iot/dashboard/sensor/th
 
 - `assets/qweather-icons.ttf` 来自和风天气图标字体，对外分发前请自行确认其许可。
 - `assets/bg-blur.jpg` 是预生成的模糊背景；`assets/icon.png` 为本项目绘制。
-- 仓库当前未声明 LICENSE（私有），如需开源请补充。
+- 本项目以 [MIT](LICENSE) 许可发布；第三方依赖各自遵循其许可（gtk-rs、tyme4rs 等均为 MIT/Apache-2.0）。
