@@ -130,9 +130,20 @@ mqtt_topic=iot/dashboard/sensor/th
 ## 打包
 
 ```bash
-./packaging/build-appimage.sh
-# → dist/LifeDashboard-x86_64.AppImage（约 2.5 MB）
+./packaging/build-appimage.sh   # → dist/LifeDashboard-x86_64.AppImage（约 2.4 MB）
+./packaging/build-deb.sh        # → dist/life-panel_0.1.0_amd64.deb（约 1.8 MB）
 ```
+
+**deb 安装**（Debian/Ubuntu）：
+
+```bash
+sudo apt install ./life-panel_0.1.0_amd64.deb
+systemctl --user enable --now life-panel   # 开机（登录）自启
+```
+
+依赖声明为 `libgtk-3-0 libpango-1.0-0 libcairo2 libgdk-pixbuf-2.0-0 libfontconfig1`，
+推荐安装 `fonts-noto-cjk`。包内包含 `/usr/bin/life-panel`、桌面项、图标、
+systemd 用户单元与 MIT 许可证；版本、维护者等元信息见 `packaging/build-deb.sh`。
 
 - 依赖系统 GTK3 / Pango / Cairo / gdk-pixbuf / fontconfig（GNOME、KDE、Xfce 桌面自带）；ISO 里不含这些库，所以只有 2.5 MB
 - 图标字体与背景已编进二进制；首次运行自动安装字体

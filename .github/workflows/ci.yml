@@ -56,3 +56,12 @@ jobs:
           name: LifeDashboard-x86_64.AppImage
           path: dist/LifeDashboard-x86_64.AppImage
           if-no-files-found: error
+
+      - name: 构建 deb
+        run: ./packaging/build-deb.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: life-panel-deb
+          path: dist/*.deb
+          if-no-files-found: error

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Life Dashboard
+Comment=时钟 / 农历 / 天气 / 温湿度 桌面面板
+Exec=life-panel
+Icon=life-panel
+Terminal=false
+Categories=Utility;
+Keywords=clock;calendar;weather;dashboard;

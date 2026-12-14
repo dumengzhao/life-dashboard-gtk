@@ -15,18 +15,8 @@ mkdir -p "$APP/usr/bin" "$APP/usr/share/applications" \
 install -m755 target/release/life-panel "$APP/usr/bin/life-panel"
 strip "$APP/usr/bin/life-panel" 2>/dev/null || true
 
-cat > "$APP/life-panel.desktop" <<'EOF'
-[Desktop Entry]
-Type=Application
-Name=Life Dashboard
-Comment=时钟 / 农历 / 天气 / 温湿度 桌面面板
-Exec=life-panel
-Icon=life-panel
-Terminal=false
-Categories=Utility;
-Keywords=clock;calendar;weather;dashboard;
-EOF
-cp "$APP/life-panel.desktop" "$APP/usr/share/applications/"
+cp packaging/life-panel.desktop "$APP/life-panel.desktop"
+cp packaging/life-panel.desktop "$APP/usr/share/applications/"
 
 cat > "$APP/AppRun" <<'EOF'
 #!/bin/sh
