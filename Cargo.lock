@@ -997,12 +997,14 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "life-panel"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
+ "base64",
  "cairo-rs",
  "gtk",
  "ksni",
  "pangocairo",
+ "ring",
  "serde_json",
  "tungstenite",
  "tyme4rs",

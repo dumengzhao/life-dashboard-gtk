@@ -1,13 +1,58 @@
-//! 数据源配置（天气接口 / MQTT），存放在用户目录，源码与二进制里不含真实地址
+//! 数据源配置（和风天气直连 JWT / MQTT），存放在用户目录，源码与二进制里不含真实地址与凭据
 use std::path::PathBuf;
 
 #[derive(Clone, Default)]
 pub struct NetCfg {
-    pub weather_url: String,
+    pub qweather_host: String,
+    pub qweather_kid: String,
+    pub qweather_sub: String,
+    pub qweather_key: String,
+    /// city = 用城市编码；coord = 用经纬度（两者只生效一个）
+    pub qweather_loc_mode: String,
+    pub qweather_city: String,
+    pub qweather_lat: String,
+    pub qweather_lon: String,
     pub mqtt_url: String,
     pub mqtt_user: String,
     pub mqtt_pass: String,
     pub mqtt_topic: String,
+}
+
+impl NetCfg {
+    pub fn loc_mode(&self) -> &str {
+        match self.qweather_loc_mode.trim() {
+            "city" => "city",
+            "coord" => "coord",
+            _ => {
+                let lat = self.qweather_lat.trim();
+                let lon = self.qweather_lon.trim();
+                if self.qweather_city.trim().is_empty() && !lat.is_empty() && !lon.is_empty() {
+                    "coord"
+                } else {
+                    "city"
+                }
+            }
+        }
+    }
+
+    /// 和风 v7 location 参数：城市编码，或 "经度,纬度"（最多两位小数）
+    pub fn weather_location(&self) -> Option<String> {
+        if self.loc_mode() == "coord" {
+            let lon: f64 = self.qweather_lon.trim().parse().ok()?;
+            let lat: f64 = self.qweather_lat.trim().parse().ok()?;
+            if !(-180.0..=180.0).contains(&lon) || !(-90.0..=90.0).contains(&lat) {
+                return None;
+            }
+            Some(format!("{lon:.2},{lat:.2}"))
+        } else {
+            let c = self.qweather_city.trim();
+            if c.is_empty() {
+                None
+            } else {
+                Some(c.to_string())
+            }
+        }
+    }
 }
 
 pub fn config_dir() -> PathBuf {
@@ -54,7 +99,14 @@ impl NetCfg {
             };
             let v = v.trim().to_string();
             match k.trim() {
-                "weather_url" => cfg.weather_url = v,
+                "qweather_host" => cfg.qweather_host = v,
+                "qweather_kid" => cfg.qweather_kid = v,
+                "qweather_sub" => cfg.qweather_sub = v,
+                "qweather_key" => cfg.qweather_key = v,
+                "qweather_loc_mode" => cfg.qweather_loc_mode = v,
+                "qweather_city" => cfg.qweather_city = v,
+                "qweather_lat" => cfg.qweather_lat = v,
+                "qweather_lon" => cfg.qweather_lon = v,
                 "mqtt_url" => cfg.mqtt_url = v,
                 "mqtt_user" => cfg.mqtt_user = v,
                 "mqtt_pass" => cfg.mqtt_pass = v,
@@ -72,12 +124,26 @@ impl NetCfg {
         let path = net_path();
         let body = format!(
             "# Life Dashboard 数据源配置（本文件含访问凭据，权限 600，不要提交到任何仓库）\n\
-             weather_url={}\n\
+             qweather_host={}\n\
+             qweather_kid={}\n\
+             qweather_sub={}\n\
+             qweather_key={}\n\
+             qweather_loc_mode={}\n\
+             qweather_city={}\n\
+             qweather_lat={}\n\
+             qweather_lon={}\n\
              mqtt_url={}\n\
              mqtt_user={}\n\
              mqtt_pass={}\n\
              mqtt_topic={}\n",
-            self.weather_url.trim(),
+            self.qweather_host.trim(),
+            self.qweather_kid.trim(),
+            self.qweather_sub.trim(),
+            self.qweather_key.trim().replace(['\n', '\r'], ""),
+            self.loc_mode(),
+            self.qweather_city.trim(),
+            self.qweather_lat.trim(),
+            self.qweather_lon.trim(),
             self.mqtt_url.trim(),
             self.mqtt_user.trim(),
             self.mqtt_pass.trim(),

@@ -293,7 +293,7 @@ fn shot(path: &str, w: i32, h: i32, dark: bool, with_data: bool) {
         st.indoor_hum = Some("45%".into());
         st.indoor_seen = true;
     } else if with_data {
-        st.weather = weather::fetch_weather(&st.net.weather_url);
+        st.weather = weather::fetch_weather(&st.net, true, &|| false);
         eprintln!("[shot] weather ok");
         st.indoor_temp = Some("22°".into());
         st.indoor_hum = Some("45%".into());
@@ -346,7 +346,8 @@ fn dump_json() {
         })
         .collect();
 
-    let weather = match weather::fetch_weather(&config::NetCfg::load().weather_url) {
+    let cfg = config::NetCfg::load();
+    let weather = match weather::fetch_weather(&cfg, true, &|| false) {
         Some(w) => serde_json::json!({
             "city": w.city,
             "update": if w.update.is_empty() { String::new() } else { format!("更新于{}", w.update) },
@@ -399,7 +400,8 @@ fn dump() {
         println!("{line}");
     }
     println!("today_info: {}", month.today_info);
-    match weather::fetch_weather(&config::NetCfg::load().weather_url) {
+    let cfg = config::NetCfg::load();
+    match weather::fetch_weather(&cfg, true, &|| false) {
         Some(w) => {
             println!("weather: {} {}° {} icon={} {}~{} update={}",
                 w.city, w.temp, w.text, w.icon, w.min, w.max, w.update);
@@ -451,6 +453,33 @@ fn enter_fullscreen(win: &gtk::Window, fs: &Cell<bool>) {
 fn exit_to_window(win: &gtk::Window, fs: &Cell<bool>) {
     win.unfullscreen();
     fs.set(false);
+}
+
+/// 将窗口带到最前：先正常 present/raise；若已被其他窗口遮挡（非 active），
+/// 用 iconify → deiconify 让 WM/Wayland 合成器重新聚焦并置顶（绕过焦点窃取限制）
+fn bring_to_front(win: &gtk::Window) {
+    let was_mapped = win.is_mapped();
+    if !win.get_visible() {
+        win.show();
+    }
+    win.deiconify();
+    win.present();
+    win.grab_focus();
+    if let Some(g) = win.window() {
+        g.raise();
+    }
+    if was_mapped && !win.is_active() {
+        win.iconify();
+        let w = win.clone();
+        glib::timeout_add_local_once(Duration::from_millis(60), move || {
+            w.deiconify();
+            w.present();
+            w.grab_focus();
+            if let Some(g) = w.window() {
+                g.raise();
+            }
+        });
+    }
 }
 
 /// 打开设置窗口：必要时先退出全屏，避免被全屏面板遮挡
@@ -514,7 +543,7 @@ fn request_weather(
     tx: &glib::Sender<Msg>,
     busy: &Arc<AtomicBool>,
     gen: &Arc<std::sync::atomic::AtomicU64>,
-    url: String,
+    cfg: config::NetCfg,
     force: bool,
     clear_on_fail: bool,
 ) {
@@ -533,7 +562,10 @@ fn request_weather(
             gen: gen.clone(),
             my,
         };
-        let w = weather::fetch_weather(&url);
+        if gen.load(Ordering::SeqCst) != my {
+            return;
+        }
+        let w = weather::fetch_weather(&cfg, force, &|| gen.load(Ordering::SeqCst) != my);
         if gen.load(Ordering::SeqCst) != my {
             return;
         }
@@ -951,17 +983,25 @@ fn main() {
         let b1 = weather_busy.clone();
         let g1 = weather_gen.clone();
         let st1 = st.clone();
-        glib::timeout_add_local_once(Duration::from_secs(1), move || {
-            let url = st1.borrow().net.weather_url.clone();
-            request_weather(&tx1, &b1, &g1, url, false, false);
+        // 等 NTP 校时（1s 启动）先写入偏移，再由 Msg::Offset 或这里发起首次拉取
+        glib::timeout_add_local_once(Duration::from_secs(2), move || {
+            let s = st1.borrow();
+            let cfg = s.net.clone();
+            let need = s.weather.is_none();
+            drop(s);
+            if need && weather::configured(&cfg) {
+                request_weather(&tx1, &b1, &g1, cfg, false, false);
+            }
         });
         let tx2 = tx.clone();
         let b2 = weather_busy.clone();
         let g2 = weather_gen.clone();
         let st2 = st.clone();
         glib::timeout_add_seconds_local(300, move || {
-            let url = st2.borrow().net.weather_url.clone();
-            request_weather(&tx2, &b2, &g2, url, false, false);
+            let cfg = st2.borrow().net.clone();
+            if weather::configured(&cfg) {
+                request_weather(&tx2, &b2, &g2, cfg, false, false);
+            }
             glib::ControlFlow::Continue
         });
     }
@@ -1069,6 +1109,11 @@ fn main() {
                 },
                 Msg::Offset(off) => {
                     s.offset_ms = off;
+                    weather::set_time_offset(off);
+                    if weather::configured(&s.net) && (s.weather.is_none() || s.weather_err) {
+                        let cfg2 = s.net.clone();
+                        request_weather(&tx4, &busy4, &genw4, cfg2, true, false);
+                    }
                 }
                 Msg::Mqtt(ev) => match ev {
                     mqtt::Event::Data { temp, hum } => {
@@ -1087,19 +1132,40 @@ fn main() {
                     }
                 },
                 Msg::Config(cfg) => {
+                    let old = s.net.clone();
+                    let mqtt_changed = old.mqtt_url.trim() != cfg.mqtt_url.trim()
+                        || old.mqtt_user.trim() != cfg.mqtt_user.trim()
+                        || old.mqtt_pass != cfg.mqtt_pass
+                        || old.mqtt_topic.trim() != cfg.mqtt_topic.trim();
+                    let weather_changed = old.qweather_host.trim() != cfg.qweather_host.trim()
+                        || old.qweather_kid.trim() != cfg.qweather_kid.trim()
+                        || old.qweather_sub.trim() != cfg.qweather_sub.trim()
+                        || old.qweather_key.trim() != cfg.qweather_key.trim()
+                        || old.loc_mode() != cfg.loc_mode()
+                        || old.weather_location() != cfg.weather_location();
                     s.net = cfg;
-                    s.indoor_temp = None;
-                    s.indoor_hum = None;
-                    s.indoor_seen = false;
-                    let gen = gen4.fetch_add(1, Ordering::SeqCst) + 1;
-                    let tx = tx4.clone();
-                    mqtt::spawn(mqtt_cfg(&s.net), gen4.clone(), gen, move |ev| {
-                        let _ = tx.send(Msg::Mqtt(ev));
-                    });
-                    let url = s.net.weather_url.clone();
-                    s.weather = None;
-                    s.weather_err = false;
-                    request_weather(&tx4, &busy4, &genw4, url, true, true);
+                    if mqtt_changed {
+                        s.indoor_temp = None;
+                        s.indoor_hum = None;
+                        s.indoor_seen = false;
+                        let gen = gen4.fetch_add(1, Ordering::SeqCst) + 1;
+                        let tx = tx4.clone();
+                        mqtt::spawn(mqtt_cfg(&s.net), gen4.clone(), gen, move |ev| {
+                            let _ = tx.send(Msg::Mqtt(ev));
+                        });
+                    }
+                    if weather_changed {
+                        if weather::configured(&s.net) {
+                            s.weather_err = false;
+                            let cfg2 = s.net.clone();
+                            request_weather(&tx4, &busy4, &genw4, cfg2, true, false);
+                        } else {
+                            genw4.fetch_add(1, Ordering::SeqCst);
+                            busy4.store(false, Ordering::SeqCst);
+                            s.weather = None;
+                            s.weather_err = false;
+                        }
+                    }
                 }
                 Msg::Tray(cmd) => match cmd {
                     TrayCmd::Quit => {
@@ -1113,7 +1179,11 @@ fn main() {
                         }
                     }
                     TrayCmd::Show => {
-                        window4.present();
+                        // 设置窗口开着且可能处于 always-on-top 层，先让出层级，保证主窗口能置顶
+                        if settings_open.get() {
+                            sui4.lower();
+                        }
+                        bring_to_front(&window4);
                         if fs4.get() {
                             window4.fullscreen();
                         }
@@ -1154,11 +1224,11 @@ fn main() {
                         save_theme(true, true);
                     }
                     TrayCmd::Refresh => {
-                        let url = s.net.weather_url.clone();
-                        if url.trim().is_empty() {
+                        if !weather::configured(&s.net) {
                             want_settings = true;
                         } else {
-                            request_weather(&tx4, &busy4, &genw4, url, true, false);
+                            let cfg2 = s.net.clone();
+                            request_weather(&tx4, &busy4, &genw4, cfg2, true, false);
                         }
                     }
                     TrayCmd::Settings => {

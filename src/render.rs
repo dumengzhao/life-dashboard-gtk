@@ -271,6 +271,16 @@ fn hash_opt_str(k: &mut u64, s: &Option<String>) {
     }
 }
 
+fn big_temp_cqh() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("BIG_TEMP")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(15.0)
+    })
+}
+
 /// 静态场景指纹：任何会改变面板静态文字/图形的状态变化都会换 key
 fn scene_key(w: i32, h: i32, st: &State) -> u64 {
     let mut k = 0xcbf29ce484222325u64;
@@ -318,10 +328,7 @@ fn scene_key(w: i32, h: i32, st: &State) -> u64 {
     }
     hash_opt_str(&mut k, &st.indoor_temp);
     hash_opt_str(&mut k, &st.indoor_hum);
-    hash_str(
-        &mut k,
-        &std::env::var("BIG_TEMP").unwrap_or_default(),
-    );
+    hash_bytes(&mut k, &big_temp_cqh().to_le_bytes());
     k
 }
 
@@ -826,10 +833,7 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
     draw_in_box(cr, &ih, rx, y0 + y2, h_h, 6.0 * v, WHITE, 1.0, pango::Weight::Normal, UI_FONT, 1.0);
 
     // 底部：实时温度（line-height 1 盒子贴底）
-    let big_cqh: f64 = std::env::var("BIG_TEMP")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(15.0);
+    let big_cqh: f64 = big_temp_cqh();
     let big_box_h = big_cqh * v;
     let big_text = if w.temp.is_empty() { "--°".to_string() } else { format!("{}°", w.temp) };
     let big_w = draw_in_box(cr, &big_text, x0 + 0.4 * u, y0 + card_h - big_box_h, big_box_h, big_cqh * v, WHITE, 1.0, pango::Weight::Normal, UI_FONT, 0.0);

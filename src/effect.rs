@@ -44,9 +44,14 @@ struct Drop {
 struct Flake {
     x: f64,
     y: f64,
+    /// 圆点雪花为半径；晶体雪花为六条主臂的长度
     r: f64,
     speed: f64,
     phase: f64,
+    rot: f64,
+    spin: f64,
+    /// 0 = 远处小圆点；1/2/3 = 不同分叉的六角雪花
+    shape: u8,
 }
 
 pub struct Effect {
@@ -118,10 +123,19 @@ impl Effect {
             for _ in 0..n {
                 let x = self.rand() * w;
                 let y = self.rand() * h;
-                let r = 1.2 + self.rand() * 2.4;
-                let speed = 55.0 + self.rand() * 85.0;
+                // 大部分是近处六角晶体，少量远处小圆点，形成远近层次
+                let (r, shape) = if self.rand() < 0.42 {
+                    (0.6 + self.rand() * 1.3, 0)
+                } else {
+                    let r = 2.0 + self.rand() * 3.8;
+                    let shape = 1 + (self.rand() * 3.0) as u8;
+                    (r, shape.min(3))
+                };
+                let speed = 36.0 + r * 12.0 + self.rand() * 36.0;
                 let phase = self.rand() * std::f64::consts::TAU;
-                self.snow.push(Flake { x, y, r, speed, phase });
+                let rot = self.rand() * std::f64::consts::TAU;
+                let spin = (self.rand() - 0.5) * 0.9;
+                self.snow.push(Flake { x, y, r, speed, phase, rot, spin, shape });
             }
         }
     }
@@ -146,7 +160,9 @@ impl Effect {
             let t = self.t;
             for f in &mut self.snow {
                 f.y += f.speed * dt;
-                f.x += (t * 1.3 + f.phase).sin() * 18.0 * dt;
+                let sway = 9.0 + f.r * 2.2;
+                f.x += (t * 1.3 + f.phase).sin() * sway * dt;
+                f.rot += f.spin * dt;
                 if f.y - f.r > h {
                     f.y = -f.r;
                     f.x = rnd(&mut seed) * w;
@@ -193,18 +209,69 @@ impl Effect {
         }
 
         if !self.snow.is_empty() {
-            // 雪：小圆点，略亮一些
-            if dark {
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.75);
-            } else {
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.92);
-            }
-            // 一次 path、一次 fill：比逐点 fill 省很多
+            let tau = std::f64::consts::TAU;
+            // 远处小圆点：低透明度，作为背景雪雾
+            let dot_a = if dark { 0.55 } else { 0.72 };
+            cr.set_source_rgba(1.0, 1.0, 1.0, dot_a);
             for f in &self.snow {
-                cr.new_sub_path();
-                cr.arc(f.x, f.y, f.r, 0.0, std::f64::consts::TAU);
+                if f.shape == 0 {
+                    cr.new_sub_path();
+                    cr.arc(f.x, f.y, f.r, 0.0, tau);
+                }
             }
             cr.fill().ok();
+
+            // 近处雪花：六角主臂 + 两侧斜分叉，不同形状/旋转/飘移
+            let flake_a = if dark { 0.82 } else { 0.94 };
+            cr.save().ok();
+            cr.set_source_rgba(1.0, 1.0, 1.0, flake_a);
+            cr.set_line_width(1.0);
+            let mut has_crystal = false;
+            for f in &self.snow {
+                if f.shape == 0 {
+                    continue;
+                }
+                has_crystal = true;
+                let l = f.r;
+                // 三种分叉形态：1=中段一对；2=近梢一对；3=两对分叉
+                let branches: &[(f64, f64)] = if l < 3.2 {
+                    &[(0.62, 0.30)]
+                } else {
+                    match f.shape {
+                        1 => &[(0.60, 0.32)],
+                        2 => &[(0.78, 0.34)],
+                        _ => &[(0.50, 0.32), (0.78, 0.24)],
+                    }
+                };
+                for k in 0..6 {
+                    let a = f.rot + k as f64 * tau / 6.0;
+                    let (ca, sa) = (a.cos(), a.sin());
+                    cr.move_to(f.x, f.y);
+                    cr.line_to(f.x + ca * l, f.y + sa * l);
+                    for &(along, frac) in branches {
+                        let bx = f.x + ca * l * along;
+                        let by = f.y + sa * l * along;
+                        let bl = l * frac;
+                        for sign in [-1.0, 1.0] {
+                            let ba = a + sign * std::f64::consts::FRAC_PI_3;
+                            cr.move_to(bx, by);
+                            cr.line_to(bx + ba.cos() * bl, by + ba.sin() * bl);
+                        }
+                    }
+                }
+            }
+            if has_crystal {
+                cr.stroke().ok();
+                // 花心小亮点
+                for f in &self.snow {
+                    if f.shape != 0 {
+                        cr.new_sub_path();
+                        cr.arc(f.x, f.y, (0.35 + f.r * 0.12).min(1.1), 0.0, tau);
+                    }
+                }
+                cr.fill().ok();
+            }
+            cr.restore().ok();
         }
 
         cr.restore().ok();
