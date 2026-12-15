@@ -232,18 +232,18 @@ fn fixture_weather() -> weather::Weather {
         ("周六", "12-20", "100", "100", "晴", "晴", "3", "12"),
     ];
     let hours = [
-        ("13H", "6", "100", "晴"),
-        ("14H", "7", "100", "晴"),
-        ("15H", "8", "101", "多云"),
-        ("16H", "8", "101", "多云"),
-        ("17H", "7", "104", "阴"),
-        ("18H", "6", "104", "阴"),
-        ("19H", "5", "305", "小雨"),
-        ("20H", "4", "305", "小雨"),
-        ("21H", "4", "400", "小雪"),
-        ("22H", "3", "400", "小雪"),
-        ("23H", "2", "150", "晴"),
-        ("0H", "2", "150", "晴"),
+        ("13时", "6", "100", "晴"),
+        ("14时", "7", "100", "晴"),
+        ("15时", "8", "101", "多云"),
+        ("16时", "8", "101", "多云"),
+        ("17时", "7", "104", "阴"),
+        ("18时", "6", "104", "阴"),
+        ("19时", "5", "305", "小雨"),
+        ("20时", "4", "305", "小雨"),
+        ("21时", "4", "400", "小雪"),
+        ("22时", "3", "400", "小雪"),
+        ("23时", "2", "150", "晴"),
+        ("0时", "2", "150", "晴"),
     ];
     weather::Weather {
         city: "示例城市 · 示例区".into(),
@@ -251,8 +251,15 @@ fn fixture_weather() -> weather::Weather {
         temp: "8".into(),
         text: "晴".into(),
         icon: "100".into(),
+        feels_like: "-3".into(),
+        humidity: "83".into(),
+        pressure: "1017".into(),
         min: "1".into(),
         max: "9".into(),
+        sunrise: "07:30".into(),
+        sunset: "17:30".into(),
+        wind_dir: "东南风".into(),
+        wind_scale: "3".into(),
         daily: days
             .iter()
             .map(|(w, d, id_, in_, td, tn, tmin, tmax)| weather::Day {
@@ -295,8 +302,8 @@ fn shot(path: &str, w: i32, h: i32, dark: bool, with_data: bool) {
     }
     if std::env::args().any(|a| a == "--fixture") {
         st.weather = Some(fixture_weather());
-        st.indoor_temp = Some("22°".into());
-        st.indoor_hum = Some("45%".into());
+        st.indoor_temp = Some("16.5°".into());
+        st.indoor_hum = Some("50%".into());
         st.indoor_time = Some("14:30:00".into());
     } else if with_data {
         st.weather = weather::fetch_weather(&st.net, true, &|| false);
@@ -1331,7 +1338,7 @@ fn main() {
     // ---- 时钟：对齐到整秒后每秒一次 ----
     schedule_tick(st.clone(), area.clone(), tray_h.clone(), tray_last.clone(), fs.clone());
 
-    // ---- 动画（仅滚动文字时重绘） ----
+    // ---- 动画（赛博主温度流动渐变 / 雨雪特效 / 滚动文字） ----
     {
         let st = st.clone();
         let area = area.clone();
@@ -1344,7 +1351,13 @@ fn main() {
                     let a = area.allocation();
                     s.effect.set_size(a.width() as f64, a.height() as f64);
                     s.effect.update(0.066);
+                    if s.cyber {
+                        s.anim += 0.066;
+                    }
                     1
+                } else if s.cyber {
+                    s.anim += 0.066;
+                    3
                 } else if s.needs_anim {
                     s.anim += 0.066;
                     2
@@ -1358,6 +1371,27 @@ fn main() {
                     let a = area.allocation();
                     let g = render::geometry(a.width(), a.height());
                     area.queue_draw_area(g.rx as i32, g.ry as i32, (39.9 * g.u) as i32 + 2, g.rh as i32);
+                }
+                3 => {
+                    let a = area.allocation();
+                    let g = render::geometry(a.width(), a.height());
+                    let (need_marquee, chart_rect) = {
+                        let s = st.borrow();
+                        (s.needs_anim, render::hourly_line_dirty_rect(&g, &s))
+                    };
+                    if need_marquee {
+                        area.queue_draw_area(g.rx as i32, g.ry as i32, (39.9 * g.u) as i32 + 2, g.rh as i32);
+                    }
+                    // 只重绘主温度与小时折线所在区域，不整窗刷新
+                    area.queue_draw_area(
+                        (g.rx + 40.0 * g.u) as i32,
+                        g.ry as i32,
+                        (32.0 * g.u) as i32 + 2,
+                        (20.4 * g.v) as i32 + 2,
+                    );
+                    if let Some((x, y, wd, ht)) = chart_rect {
+                        area.queue_draw_area(x, y, wd, ht);
+                    }
                 }
                 _ => {}
             }

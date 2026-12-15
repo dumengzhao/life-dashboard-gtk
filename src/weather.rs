@@ -69,8 +69,15 @@ pub struct Weather {
     pub temp: String,
     pub text: String,
     pub icon: String,
+    pub feels_like: String,
+    pub humidity: String,
+    pub pressure: String,
     pub min: String,
     pub max: String,
+    pub sunrise: String,
+    pub sunset: String,
+    pub wind_dir: String,
+    pub wind_scale: String,
     pub daily: Vec<Day>,
     pub hourly: Vec<Hour>,
 }
@@ -205,6 +212,11 @@ fn parse_now(root: &Value, w: &mut Weather) -> Result<(), String> {
     w.temp = s(n, "temp");
     w.text = s(n, "text");
     w.icon = s(n, "icon");
+    w.feels_like = s(n, "feelsLike");
+    w.humidity = s(n, "humidity");
+    w.pressure = s(n, "pressure");
+    w.wind_dir = s(n, "windDir");
+    w.wind_scale = s(n, "windScale");
     let up = s(root, "updateTime");
     if up.len() >= 16 {
         w.update = up[11..16].to_string();
@@ -222,7 +234,13 @@ fn parse_daily(root: &Value, w: &mut Weather) -> Result<(), String> {
         return Err("daily 为空".into());
     }
     let mut out = Vec::new();
-    for d in daily.iter().take(7) {
+    let mut sunrise = String::new();
+    let mut sunset = String::new();
+    for (i, d) in daily.iter().take(7).enumerate() {
+        if i == 0 {
+            sunrise = s(d, "sunrise");
+            sunset = s(d, "sunset");
+        }
         let fx = s(d, "fxDate");
         let (y, m, dd) = if fx.len() >= 10 {
             (
@@ -250,6 +268,8 @@ fn parse_daily(root: &Value, w: &mut Weather) -> Result<(), String> {
         });
     }
     w.daily = out;
+    w.sunrise = sunrise;
+    w.sunset = sunset;
     if let Some(d) = w.daily.first() {
         w.min = d.tmin.clone();
         w.max = d.tmax.clone();
@@ -268,7 +288,7 @@ fn parse_hourly(root: &Value, w: &mut Weather) -> Result<(), String> {
         let ft = s(h, "fxTime");
         let hour = if ft.len() >= 13 {
             let hv = ft[11..13].parse::<i32>().unwrap_or(0) % 24;
-            format!("{hv}H")
+            format!("{hv}时")
         } else {
             String::new()
         };
@@ -293,7 +313,7 @@ struct QwCache {
 static QW_CACHE: Mutex<Option<QwCache>> = Mutex::new(None);
 
 /// 直连和风 v7：实时每 5 分钟；小时每 30 分钟；7 日每 1 小时；force=true 全部重拉。
-/// cancelled 用于配置反复切换时让旧请求立即退出，不占网络也不写回旧位置缓存。
+/// 不再调用空气质量接口；cancelled 用于配置反复切换时让旧请求立即退出，不占网络也不写回旧位置缓存。
 pub fn fetch_weather(cfg: &NetCfg, force: bool, cancelled: &dyn Fn() -> bool) -> Option<Weather> {
     let host = normalize_host(&cfg.qweather_host)?;
     let loc = match cfg.weather_location() {
