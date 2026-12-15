@@ -93,7 +93,7 @@ pub enum Msg {
     WeatherErr,
     Offset(i64),
     Mqtt(mqtt::Event),
-    Tray(TrayCmd),
+    Tray(TrayCmd, Option<String>),
     Config(config::NetCfg),
     Update(UptEvent),
 }
@@ -457,7 +457,7 @@ fn exit_to_window(win: &gtk::Window, fs: &Cell<bool>) {
 
 /// 将窗口带到最前：先正常 present/raise；若已被其他窗口遮挡（非 active），
 /// 用 iconify → deiconify 让 WM/Wayland 合成器重新聚焦并置顶（绕过焦点窃取限制）
-fn bring_to_front(win: &gtk::Window) {
+fn bring_to_front(win: &gtk::Window, token: Option<&str>) {
     let was_mapped = win.is_mapped();
     if !win.get_visible() {
         win.show();
@@ -468,7 +468,12 @@ fn bring_to_front(win: &gtk::Window) {
     if let Some(g) = win.window() {
         g.raise();
     }
-    if was_mapped && !win.is_active() {
+    // Wayland 下 GTK3 的 set_startup_id 会立刻用该 token 发 xdg_activation 请求；
+    // 放在 present 之后，避免 present 用无效时间戳再发一次激活把有效请求覆盖/淹没
+    if let Some(t) = token {
+        win.set_startup_id(t);
+    }
+    if was_mapped && !win.is_active() && token.is_none() {
         win.iconify();
         let w = win.clone();
         glib::timeout_add_local_once(Duration::from_millis(60), move || {
@@ -489,13 +494,14 @@ fn open_settings(
     was_full: &Rc<Cell<bool>>,
     settings_open: &Rc<Cell<bool>>,
     sui: &settings::SettingsUi,
+    token: Option<&str>,
 ) {
     settings_open.set(true);
     if fs.get() {
         exit_to_window(win, fs);
         was_full.set(true);
     }
-    sui.show(&config::NetCfg::load());
+    sui.show_with_token(&config::NetCfg::load(), token);
 }
 
 /// 解析 --effect rain|snow|sleet
@@ -873,7 +879,7 @@ fn main() {
     // --settings：启动即打开数据源设置（首次配置或排查时用）
     let start_with_settings = args.iter().any(|a| a == "--settings");
     if start_with_settings {
-        open_settings(&window, &fs, &was_full, &settings_open, &sui);
+        open_settings(&window, &fs, &was_full, &settings_open, &sui, None);
     }
 
     // 延后进全屏：让窗口管理器先记住正常几何；若设置窗口开着则不抢焦点
@@ -1009,11 +1015,11 @@ fn main() {
     {
         let tx1 = tx.clone();
         glib::timeout_add_local_once(Duration::from_secs(30), move || {
-            let _ = tx1.send(Msg::Tray(TrayCmd::CheckUpdate));
+            let _ = tx1.send(Msg::Tray(TrayCmd::CheckUpdate, None));
         });
         let tx2 = tx.clone();
         glib::timeout_add_seconds_local(12 * 3600, move || {
-            let _ = tx2.send(Msg::Tray(TrayCmd::CheckUpdate));
+            let _ = tx2.send(Msg::Tray(TrayCmd::CheckUpdate, None));
             glib::ControlFlow::Continue
         });
     }
@@ -1059,6 +1065,7 @@ fn main() {
         rx.attach(None, move |msg| {
             let mut s = st.borrow_mut();
             let mut want_settings = false;
+            let mut settings_token: Option<String> = None;
             match msg {
                 Msg::Weather(w) => {
                     // Some = 新数据；None = 配置变更后清空
@@ -1167,7 +1174,7 @@ fn main() {
                         }
                     }
                 }
-                Msg::Tray(cmd) => match cmd {
+                Msg::Tray(cmd, token) => match cmd {
                     TrayCmd::Quit => {
                         // 由 systemd 托管时交给 systemd 停（否则 Restart=always 会立刻拉起）
                         if std::env::var_os("INVOCATION_ID").is_some() {
@@ -1183,7 +1190,7 @@ fn main() {
                         if settings_open.get() {
                             sui4.lower();
                         }
-                        bring_to_front(&window4);
+                        bring_to_front(&window4, token.as_deref());
                         if fs4.get() {
                             window4.fullscreen();
                         }
@@ -1226,6 +1233,7 @@ fn main() {
                     TrayCmd::Refresh => {
                         if !weather::configured(&s.net) {
                             want_settings = true;
+                            settings_token = token.clone();
                         } else {
                             let cfg2 = s.net.clone();
                             request_weather(&tx4, &busy4, &genw4, cfg2, true, false);
@@ -1233,6 +1241,7 @@ fn main() {
                     }
                     TrayCmd::Settings => {
                         want_settings = true;
+                        settings_token = token.clone();
                     }
                     TrayCmd::CheckUpdate => {
                         s.upd_label = "检查更新中…".into();
@@ -1275,7 +1284,14 @@ fn main() {
             let (upd_label, upd_ready, upd_busy) = (s.upd_label.clone(), s.upd_ready, s.upd_busy);
             drop(s);
             if want_settings {
-                open_settings(&window4, &fs4, &was4, &open4, &sui4);
+                open_settings(
+                    &window4,
+                    &fs4,
+                    &was4,
+                    &open4,
+                    &sui4,
+                    settings_token.as_deref(),
+                );
             }
             sync_tray(&tray_h4, &tray_last4, dark, manual, fs4.get(), startup_full);
             sync_tray_update(&tray_h4, &upd_last4, &upd_label, upd_ready, upd_busy);

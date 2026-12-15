@@ -59,7 +59,12 @@ pub fn tray_icons(size: i32) -> Vec<Icon> {
 
 impl LifeTray {
     fn send(&self, cmd: TrayCmd) {
-        let _ = self.tx.send(Msg::Tray(cmd));
+        // Wayland 下必须带 xdg_activation token，gtk_window_set_startup_id 后 present 才能真正置顶/聚焦
+        let token = ksni::current_xdg_activation_token();
+        if std::env::var_os("LIFE_DEBUG").is_some() {
+            eprintln!("[tray] cmd token={}", token.is_some());
+        }
+        let _ = self.tx.send(Msg::Tray(cmd, token));
     }
 
     fn check(label: &str, checked: bool, cmd: TrayCmd) -> MenuItem<Self> {

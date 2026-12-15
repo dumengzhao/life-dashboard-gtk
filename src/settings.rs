@@ -18,6 +18,8 @@ const CSS: &str = r#"
 .lp-hint  { color: #7d8797; font-size: 90%; }
 .lp-entry { min-width: 340px; }
 .lp-coord { min-width: 150px; }
+.lp-window radiobutton, .lp-window checkbutton { color: #e6eaf2; }
+.lp-window radiobutton label, .lp-window checkbutton label { color: #e6eaf2; }
 "#;
 
 fn install_css() {
@@ -47,7 +49,8 @@ pub struct SettingsUi {
     kid: gtk::Entry,
     sub: gtk::Entry,
     key: gtk::Entry,
-    mode: gtk::ComboBoxText,
+    mode_city: gtk::RadioButton,
+    mode_coord: gtk::RadioButton,
     city: gtk::Entry,
     lat: gtk::Entry,
     lon: gtk::Entry,
@@ -127,14 +130,15 @@ impl SettingsUi {
         let mode_label = gtk::Label::new(Some("位置方式"));
         mode_label.set_xalign(1.0);
         mode_label.style_context().add_class("lp-label");
-        let mode = gtk::ComboBoxText::new();
-        mode.append(Some("city"), "城市编码");
-        mode.append(Some("coord"), "经纬度");
-        mode.set_active_id(Some("city"));
-        mode.set_hexpand(true);
+        let mode_city = gtk::RadioButton::with_label("城市编码");
+        let mode_coord = gtk::RadioButton::with_label_from_widget(&mode_city, "经纬度");
+        mode_city.set_active(true);
+        let mode_box = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        mode_box.add(&mode_city);
+        mode_box.add(&mode_coord);
         let r = row.get();
         grid.attach(&mode_label, 0, r, 1, 1);
-        grid.attach(&mode, 1, r, 1, 1);
+        grid.attach(&mode_box, 1, r, 1, 1);
         row.set(r + 1);
 
         let city = add_field("城市编码", "", false, "101010100");
@@ -171,9 +175,9 @@ impl SettingsUi {
             let city = city.clone();
             let lat = lat.clone();
             let lon = lon.clone();
-            let mode_for_cb = mode.clone();
-            mode.connect_changed(move |_| {
-                let coord = mode_for_cb.active_id().as_deref() == Some("coord");
+            let coord_btn = mode_coord.clone();
+            mode_coord.connect_toggled(move |_| {
+                let coord = coord_btn.is_active();
                 city.set_sensitive(!coord);
                 lat.set_sensitive(coord);
                 lon.set_sensitive(coord);
@@ -245,7 +249,7 @@ impl SettingsUi {
             let k = kid.clone();
             let s = sub.clone();
             let ky = key.clone();
-            let md = mode.clone();
+            let md_coord = mode_coord.clone();
             let c = city.clone();
             let la = lat.clone();
             let lo = lon.clone();
@@ -262,10 +266,11 @@ impl SettingsUi {
                     qweather_kid: k.text().to_string(),
                     qweather_sub: s.text().to_string(),
                     qweather_key: ky.text().to_string(),
-                    qweather_loc_mode: md
-                        .active_id()
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "city".into()),
+                    qweather_loc_mode: if md_coord.is_active() {
+                        "coord".into()
+                    } else {
+                        "city".into()
+                    },
                     qweather_city: c.text().to_string(),
                     qweather_lat: la.text().to_string(),
                     qweather_lon: lo.text().to_string(),
@@ -298,7 +303,8 @@ impl SettingsUi {
             kid,
             sub,
             key,
-            mode,
+            mode_city,
+            mode_coord,
             city,
             lat,
             lon,
@@ -310,7 +316,7 @@ impl SettingsUi {
     }
 
     /// 将设置窗口置顶/聚焦；被遮挡时用 iconify → deiconify 让合成器重新激活
-    pub fn present(&self) {
+    pub fn present(&self, token: Option<&str>) {
         let was_mapped = self.win.is_mapped();
         self.win.set_keep_above(true);
         if !self.win.get_visible() {
@@ -322,7 +328,11 @@ impl SettingsUi {
         if let Some(g) = self.win.window() {
             g.raise();
         }
-        if was_mapped && !self.win.is_active() {
+        // Wayland 下 set_startup_id 会立刻用 token 激活窗口，放在 present 之后
+        if let Some(t) = token {
+            self.win.set_startup_id(t);
+        }
+        if was_mapped && !self.win.is_active() && token.is_none() {
             self.win.iconify();
             let w = self.win.clone();
             gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(60), move || {
@@ -344,13 +354,17 @@ impl SettingsUi {
         }
     }
 
-    pub fn show(&self, cur: &NetCfg) {
+    pub fn show_with_token(&self, cur: &NetCfg, token: Option<&str>) {
         self.host.set_text(&cur.qweather_host);
         self.kid.set_text(&cur.qweather_kid);
         self.sub.set_text(&cur.qweather_sub);
         self.key.set_text(&cur.qweather_key);
         let mode = cur.loc_mode();
-        self.mode.set_active_id(Some(mode));
+        if mode == "coord" {
+            self.mode_coord.set_active(true);
+        } else {
+            self.mode_city.set_active(true);
+        }
         let coord = mode == "coord";
         self.city.set_sensitive(!coord);
         self.lat.set_sensitive(coord);
@@ -368,7 +382,7 @@ impl SettingsUi {
         };
         self.topic.set_text(topic);
         self.hint.set_text(&hint_text());
-        self.present();
+        self.present(token);
         if std::env::var_os("LIFE_DEBUG").is_some() {
             let w = self.win.clone();
             gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
