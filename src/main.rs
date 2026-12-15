@@ -22,7 +22,7 @@ use render::Backdrop;
 const ICON_JSON: &str = include_str!("../assets/qweather-icons.json");
 
 fn load_bg() -> Option<gdk_pixbuf::Pixbuf> {
-    // 优先本机自定义背景（私人图片不随仓库分发）
+    // 优先本机自定义背景；不存在时使用内置背景图
     let bg_path = config::background_path();
     if bg_path.exists() {
         if let Ok(data) = std::fs::read(&bg_path) {
@@ -46,6 +46,8 @@ pub struct State {
     pub prev_auto: i8,
     pub offset_ms: i64,
     pub clock: String,
+    /// 当前公历日期 (年, 月, 日)，用于跨天（含休眠/校时跳秒）重建日历
+    pub date: (i32, i32, i32),
     pub month: calendar::Month,
     pub weather: Option<weather::Weather>,
     pub icons: HashMap<String, u32>,
@@ -190,6 +192,7 @@ fn make_state() -> State {
         prev_auto: if auto_dark { 1 } else { 0 },
         offset_ms: 0,
         clock: format!("{:02}:{:02}:{:02}", hh, now.minute(), now.second()),
+        date: (y, m, d),
         month: calendar::build(y, m, d),
         weather: None,
         icons,
@@ -602,8 +605,9 @@ fn tick(
     let (hh, mi, ss) = (dt.hour(), dt.minute(), dt.second());
     s.clock = format!("{:02}:{:02}:{:02}", hh, mi, ss);
 
-    // 跨天重建日历（每天只做一次）
-    if hh == 0 && mi == 0 && ss == 0 {
+    // 跨天重建日历：按日期变化判断，避免休眠/校时跳秒错过 00:00:00 后不再更新
+    if s.date != (y, mo, d) {
+        s.date = (y, mo, d);
         s.month = calendar::build(y, mo, d);
     }
 
@@ -1182,12 +1186,7 @@ fn main() {
                         if s.upd_busy {
                             return glib::ControlFlow::Continue;
                         }
-                        if update::appimage_path().is_none() {
-                            s.upd_label = "deb 安装请用 apt 升级".into();
-                            s.upd_ready = false;
-                            s.upd_busy = false;
-                            s.upd_release = None;
-                        } else if let Some(rel) = s.upd_release.clone() {
+                        if let Some(rel) = s.upd_release.clone() {
                             s.upd_label = "正在下载更新…".into();
                             s.upd_busy = true;
                             let tx = tx4.clone();

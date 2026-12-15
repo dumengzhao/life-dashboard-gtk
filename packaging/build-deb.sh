@@ -13,13 +13,29 @@ OUT="dist/life-panel_${VERSION}_${ARCH}.deb"
 rm -rf "$ROOT" "$OUT"
 mkdir -p "$ROOT/DEBIAN" \
          "$ROOT/usr/bin" \
+         "$ROOT/usr/lib/life-panel" \
          "$ROOT/usr/share/applications" \
          "$ROOT/usr/share/icons/hicolor/256x256/apps" \
          "$ROOT/usr/share/doc/life-panel" \
          "$ROOT/usr/lib/systemd/user"
 
-install -m755 target/release/life-panel "$ROOT/usr/bin/life-panel"
-strip "$ROOT/usr/bin/life-panel" 2>/dev/null || true
+install -m755 target/release/life-panel "$ROOT/usr/lib/life-panel/life-panel"
+strip "$ROOT/usr/lib/life-panel/life-panel" 2>/dev/null || true
+
+# 启动器：优先执行应用内更新写入的用户副本（无需 root 即可自更新）
+cat > "$ROOT/usr/bin/life-panel" <<'WRAP'
+#!/bin/sh
+if [ -x "$HOME/.local/bin/life-panel" ]; then
+    exec "$HOME/.local/bin/life-panel" "$@"
+fi
+SELF=$(readlink -f "$0" 2>/dev/null || echo "$0")
+BIN="$(dirname "$SELF")/../lib/life-panel/life-panel"
+if [ -x "$BIN" ]; then
+    exec "$BIN" "$@"
+fi
+exec /usr/lib/life-panel/life-panel "$@"
+WRAP
+chmod 755 "$ROOT/usr/bin/life-panel"
 cp packaging/life-panel.desktop "$ROOT/usr/share/applications/life-panel.desktop"
 cp assets/icon.png "$ROOT/usr/share/icons/hicolor/256x256/apps/life-panel.png"
 cp LICENSE "$ROOT/usr/share/doc/life-panel/copyright"

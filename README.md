@@ -20,7 +20,7 @@ Linux 桌面常驻信息面板：时钟、农历节气节日、月历、天气�
 | 全局 | 16:9 内容区自适应 + 圆角外边框；昼夜主题（6:00–20:00 亮色）；点击左上角 20×20 热区手动切换 |
 | 托盘 | 显示面板 / 全屏切换 / 启动时全屏 / 主题三选一 / 立即刷新 / 检查更新 / 设置 / 退出 |
 | 天气特效 | 当前天气为雨/雪时，全屏叠加雨丝或雪花（3xx=雨、4xx=雪、404 等=雨夹雪），随天气自动开关 |
-| 自动更新 | 启动 30 秒后与每 12 小时静默检查 GitHub Releases；有新版时托盘项变为「更新到 vX」，点击即下载、校验、替换并重启（仅 AppImage；deb 请用 apt） |
+| 自动更新 | 启动 30 秒后与每 12 小时静默检查 GitHub Releases；有新版时托盘项变为「更新到 vX」，点击即下载、校验、替换并重启（AppImage 替换自身；deb 更新写到 `~/.local/bin/life-panel`，启动器优先使用） |
 | 常驻 | systemd 用户服务，登录即启动；关窗收进托盘；崩溃 3 秒内自动拉起 |
 
 ## 技术栈
@@ -32,7 +32,7 @@ Linux 桌面常驻信息面板：时钟、农历节气节日、月历、天气�
 | HTTP | `ureq`（天气接口 + HTTP 兜底校时） |
 | MQTT | `tungstenite`（WSS）+ 手写 MQTT 3.1.1 报文 |
 | 托盘 | `ksni 0.3`（纯 Rust StatusNotifierItem） |
-| 资源 | 模糊背景、图标字体、图标码表全部 `include_bytes!` 编进二进制，无外部文件依赖 |
+| 资源 | 背景图、图标字体、图标码表全部 `include_bytes!` 编进二进制，无外部文件依赖 |
 
 ## 快速开始
 
@@ -57,7 +57,7 @@ cargo build --release
 | `--version` | 打印版本号后退出 |
 
 > 发布源默认是 GitHub Releases；设 `LIFE_UPDATE_BASE`（如 `https://你的镜像`）可指向自建镜像，
-> 目录结构需保持 `/releases/latest` 与 `/releases/download/<tag>/LifeDashboard-x86_64.AppImage`。
+> 目录结构需保持 `/releases/latest`、`/releases/download/<tag>/LifeDashboard-x86_64.AppImage` 与 `/releases/download/<tag>/life-panel_<版本>_amd64.deb`。
 
 ## 常驻与开机自启
 
@@ -87,7 +87,7 @@ journalctl --user -u life-panel -f      # 看日志
 | `~/.config/life-panel/startup_full` | `1` / `0`，启动是否全屏（默认 `1`） |
 | `~/.local/share/fonts/qweather-icons.ttf` | 首次运行写入，并自动 `fc-cache`（用 `fc-list :file=` 检查索引，缓存丢了会重建） |
 | `~/.config/life-panel/network.conf` | 数据源配置（见下节），权限 600 |
-| `~/.config/life-panel/background.jpg` | 可选：自定义背景图；不存在时用内置的中性渐变背景 |
+| `~/.config/life-panel/background.jpg` | 可选：覆盖内置亮色背景图（默认已打包背景图） |
 
 ### 数据源配置
 
@@ -150,8 +150,9 @@ systemctl --user enable --now life-panel   # 开机（登录）自启
 ```
 
 依赖声明为 `libgtk-3-0 libpango-1.0-0 libcairo2 libgdk-pixbuf-2.0-0 libfontconfig1`，
-推荐安装 `fonts-noto-cjk`。包内包含 `/usr/bin/life-panel`、桌面项、图标、
-systemd 用户单元与 MIT 许可证；版本、维护者等元信息见 `packaging/build-deb.sh`。
+推荐安装 `fonts-noto-cjk`。包内包含 `/usr/lib/life-panel/life-panel`（实际程序）、`/usr/bin/life-panel`（启动器，
+优先运行 `~/.local/bin/life-panel` 自更新副本）、桌面项、图标、systemd 用户单元与 MIT 许可证；
+版本、维护者等元信息见 `packaging/build-deb.sh`。
 
 - 依赖系统 GTK3 / Pango / Cairo / gdk-pixbuf / fontconfig（GNOME、KDE、Xfce 桌面自带）；ISO 里不含这些库，所以只有 2.5 MB
 - 图标字体与背景已编进二进制；首次运行自动安装字体
@@ -194,7 +195,7 @@ systemd 用户单元与 MIT 许可证；版本、维护者等元信息见 `packa
 │   ├── weather.rs    天气接口、HTTP 校时、NTP 校时
 │   ├── mqtt.rs       最小 MQTT 3.1.1 over WSS
 │   └── tray.rs       StatusNotifierItem 托盘与菜单
-├── assets/           模糊背景、应用图标、和风图标字体与码表
+├── assets/           背景图、应用图标、和风图标字体与码表
 ├── docs/             截图
 ├── packaging/        AppImage 打包脚本、.desktop 自启模板
 ├── life-panel.service
@@ -204,5 +205,5 @@ systemd 用户单元与 MIT 许可证；版本、维护者等元信息见 `packa
 ## 素材与授权
 
 - `assets/qweather-icons.ttf` 来自和风天气图标字体，对外分发前请自行确认其许可。
-- `assets/bg-blur.jpg` 是预生成的模糊背景；`assets/icon.png` 为本项目绘制。
+- `assets/bg-blur.jpg` 是打包进二进制的亮色背景图；`assets/icon.png` 为本项目绘制。
 - 本项目以 [MIT](LICENSE) 许可发布；第三方依赖各自遵循其许可（gtk-rs、tyme4rs 等均为 MIT/Apache-2.0）。
