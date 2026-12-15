@@ -252,7 +252,7 @@ fn parse_daily(root: &Value, w: &mut Weather) -> Result<(), String> {
             (0, 1, 1)
         };
         let date = if fx.len() > 6 {
-            fx[5..].to_string()
+            fx[5..].replace('-', "/")
         } else {
             fx.clone()
         };

@@ -223,13 +223,13 @@ fn make_state() -> State {
 /// 造一份示例天气数据：文档截图用，避免把真实城市/天气写进仓库
 fn fixture_weather() -> weather::Weather {
     let days = [
-        ("周日", "12-14", "100", "100", "晴", "晴", "1", "9"),
-        ("周一", "12-15", "101", "101", "多云", "多云", "2", "10"),
-        ("周二", "12-16", "305", "305", "小雨", "小雨", "3", "8"),
-        ("周三", "12-17", "400", "400", "小雪", "小雪", "-1", "4"),
-        ("周四", "12-18", "104", "104", "阴", "阴", "0", "6"),
-        ("周五", "12-19", "102", "102", "少云", "少云", "2", "11"),
-        ("周六", "12-20", "100", "100", "晴", "晴", "3", "12"),
+        ("周日", "12/14", "100", "150", "晴", "晴", "1", "9"),
+        ("周一", "12/15", "101", "151", "多云", "多云", "2", "10"),
+        ("周二", "12/16", "305", "305", "小雨", "小雨", "3", "8"),
+        ("周三", "12/17", "400", "400", "小雪", "小雪", "-1", "4"),
+        ("周四", "12/18", "104", "104", "阴", "阴", "0", "6"),
+        ("周五", "12/19", "102", "151", "少云", "多云", "2", "11"),
+        ("周六", "12/20", "100", "150", "晴", "晴", "3", "12"),
     ];
     let hours = [
         ("13时", "6", "100", "晴"),
@@ -1375,12 +1375,24 @@ fn main() {
                 3 => {
                     let a = area.allocation();
                     let g = render::geometry(a.width(), a.height());
-                    let (need_marquee, chart_rect) = {
+                    let (need_marquee, chart_rect, day7_rect) = {
                         let s = st.borrow();
-                        (s.needs_anim, render::hourly_line_dirty_rect(&g, &s))
+                        (
+                            s.needs_anim,
+                            render::hourly_line_dirty_rect(&g, &s),
+                            render::day7_lines_dirty_rect(&g, &s),
+                        )
                     };
                     if need_marquee {
                         area.queue_draw_area(g.rx as i32, g.ry as i32, (39.9 * g.u) as i32 + 2, g.rh as i32);
+                    } else {
+                        // 时钟整体渐变：只重绘左栏上部时钟区域
+                        area.queue_draw_area(
+                            g.rx as i32,
+                            g.ry as i32,
+                            (39.9 * g.u) as i32 + 2,
+                            (24.0 * g.v) as i32 + 2,
+                        );
                     }
                     // 只重绘主温度与小时折线所在区域，不整窗刷新
                     area.queue_draw_area(
@@ -1390,6 +1402,9 @@ fn main() {
                         (20.4 * g.v) as i32 + 2,
                     );
                     if let Some((x, y, wd, ht)) = chart_rect {
+                        area.queue_draw_area(x, y, wd, ht);
+                    }
+                    if let Some((x, y, wd, ht)) = day7_rect {
                         area.queue_draw_area(x, y, wd, ht);
                     }
                 }
