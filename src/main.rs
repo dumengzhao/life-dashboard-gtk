@@ -55,7 +55,6 @@ pub struct State {
     pub indoor_hum: Option<String>,
     /// 上次收到 MQTT 温湿度数据的时间 HH:MM:SS
     pub indoor_time: Option<String>,
-    pub indoor_seen: bool,
     pub mqtt_down: bool,
     pub selected: Option<String>,
     pub selected_until: Instant,
@@ -203,7 +202,6 @@ fn make_state() -> State {
         indoor_temp: None,
         indoor_hum: None,
         indoor_time: None,
-        indoor_seen: false,
         mqtt_down: false,
         selected: None,
         selected_until: Instant::now(),
@@ -299,13 +297,13 @@ fn shot(path: &str, w: i32, h: i32, dark: bool, with_data: bool) {
         st.weather = Some(fixture_weather());
         st.indoor_temp = Some("22°".into());
         st.indoor_hum = Some("45%".into());
-        st.indoor_seen = true;
+        st.indoor_time = Some("14:30:00".into());
     } else if with_data {
         st.weather = weather::fetch_weather(&st.net, true, &|| false);
         eprintln!("[shot] weather ok");
         st.indoor_temp = Some("22°".into());
         st.indoor_hum = Some("45%".into());
-        st.indoor_seen = true;
+        st.indoor_time = Some("14:30:00".into());
     }
     eprintln!("[shot] begin render");
     let surf = gtk::cairo::ImageSurface::create(gtk::cairo::Format::Rgb24, w, h).unwrap();
@@ -1148,7 +1146,6 @@ fn main() {
                         if let Some(h) = hum {
                             s.indoor_hum = Some(format!("{}%", h));
                         }
-                        s.indoor_seen = true;
                         s.mqtt_down = false;
                     }
                     mqtt::Event::Status(ok) => {
@@ -1173,7 +1170,6 @@ fn main() {
                         s.indoor_temp = None;
                         s.indoor_hum = None;
                         s.indoor_time = None;
-                        s.indoor_seen = false;
                         let gen = gen4.fetch_add(1, Ordering::SeqCst) + 1;
                         let tx = tx4.clone();
                         mqtt::spawn(mqtt_cfg(&s.net), gen4.clone(), gen, move |ev| {

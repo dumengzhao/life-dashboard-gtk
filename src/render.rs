@@ -202,6 +202,7 @@ fn round_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
 pub struct Backdrop {
     cal: CalCache,
     clock: Option<ClockCache>,
+    indoor: Option<IndoorCache>,
     bg: Option<gtk::gdk_pixbuf::Pixbuf>,
     scene: Option<cairo::ImageSurface>,
     key: Option<u64>,
@@ -215,9 +216,17 @@ struct ClockCache {
     pad: f64,
 }
 
+/// 右上室内温湿度/时间块缓存：MQTT 更新或状态变化时才重新排版
+struct IndoorCache {
+    key: String,
+    surf: cairo::ImageSurface,
+    w: f64,
+    margin: f64,
+}
+
 impl Backdrop {
     pub fn new() -> Self {
-        Self { cal: CalCache::new(), clock: None, bg: None, scene: None, key: None }
+        Self { cal: CalCache::new(), clock: None, indoor: None, bg: None, scene: None, key: None }
     }
 
     pub fn set_source(&mut self, bg: Option<gtk::gdk_pixbuf::Pixbuf>) {
@@ -506,10 +515,6 @@ fn scene_key(w: i32, h: i32, st: &State) -> u64 {
         }
         None => hash_bytes(&mut k, &[0]),
     }
-    hash_opt_str(&mut k, &st.indoor_temp);
-    hash_opt_str(&mut k, &st.indoor_hum);
-    hash_opt_str(&mut k, &st.indoor_time);
-    hash_bytes(&mut k, &[st.indoor_seen as u8, st.mqtt_down as u8]);
     hash_bytes(&mut k, &big_temp_cqh().to_le_bytes());
     k
 }
@@ -596,6 +601,9 @@ pub fn draw(cr: &cairo::Context, w: i32, h: i32, st: &State, bd: &mut Backdrop) 
     cr.clip();
     if clip.2 > g.rx && clip.0 < split && clip.3 > g.ry && clip.1 < g.ry + g.rh {
         draw_left_dynamic(cr, &g, st, &bd.cal, &mut bd.clock);
+    }
+    if clip.2 > split && clip.0 < g.rx + g.rw && clip.3 > g.ry && clip.1 < g.ry + g.rh {
+        draw_indoor_block(cr, &g, st, &mut bd.indoor);
     }
     cr.restore().ok();
 
@@ -1073,6 +1081,113 @@ fn icon_char(map: &HashMap<String, u32>, code: &str) -> Option<char> {
     map.get(code).and_then(|c| char::from_u32(*c))
 }
 
+/// 右上环境温湿度块 + 最近 MQTT 数据时间（动态层，缓存成小图，动画帧只贴图）
+fn draw_indoor_block(
+    cr: &cairo::Context,
+    g: &Geometry,
+    st: &State,
+    slot: &mut Option<IndoorCache>,
+) {
+    let pal = palette(st);
+    let num_font = if pal.cyber { MONO_FONT } else { UI_FONT };
+    let u = g.u;
+    let v = g.v;
+    let x0 = g.rx + 40.3 * u;
+    let y0 = g.ry;
+    let width = 100.0 * u - 40.3 * u;
+    let card_h = 20.0 * v;
+    let t_h = 6.0 * v;
+    let h_h = 6.0 * v;
+    let tsp_h = 2.4 * v;
+    let tsp_m = 0.8 * v;
+    let block = t_h + h_h + tsp_h;
+    let gap = ((card_h - block - tsp_m) / 4.0).max(0.0);
+    let rx = x0 + width - 1.6 * u;
+    let y1 = gap;
+    let y2 = y1 + t_h + gap;
+    let y3 = y2 + h_h + gap + tsp_m;
+    let it = st.indoor_temp.clone().unwrap_or_else(|| "--°".into());
+    let ih = st.indoor_hum.clone().unwrap_or_else(|| "--%".into());
+    let label = match (&st.indoor_time, st.mqtt_down) {
+        (Some(t), true) => format!("{t} (断开)"),
+        (Some(t), false) => t.clone(),
+        (None, _) => "环境温湿度".to_string(),
+    };
+    let scale1 = (cr.matrix().xx() - 1.0).abs() < 0.01;
+    if scale1 {
+        let key = format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            it,
+            ih,
+            label,
+            st.mqtt_down as u8,
+            pal.cyber as u8,
+            g.rw.round() as i32,
+            g.rh.round() as i32
+        );
+        if slot.as_ref().is_none_or(|c| c.key != key) {
+            let w_it = text_size(cr, &it, 6.0 * v, pango::Weight::Normal, num_font).0;
+            let w_ih = text_size(cr, &ih, 6.0 * v, pango::Weight::Normal, num_font).0;
+            let w_lb = text_size(cr, &label, 2.4 * v, pango::Weight::Normal, UI_FONT).0;
+            let margin = 6.0;
+            let sw = w_it.max(w_ih).max(w_lb).ceil() + margin;
+            let sh = (y3 + tsp_h + margin).ceil();
+            let mut built = false;
+            if let Ok(surf) = cairo::ImageSurface::create(cairo::Format::ARgb32, sw.max(1.0) as i32, sh.max(1.0) as i32) {
+                if let Ok(cc) = cairo::Context::new(&surf) {
+                    let srx = sw - margin;
+                    draw_in_box(&cc, &it, srx, y1, t_h, 6.0 * v, pal.text, 1.0, pango::Weight::Normal, num_font, 1.0);
+                    draw_in_box(&cc, &ih, srx, y2, h_h, 6.0 * v, pal.text, 1.0, pango::Weight::Normal, num_font, 1.0);
+                    draw_in_box(
+                        &cc,
+                        &label,
+                        srx,
+                        y3,
+                        tsp_h,
+                        2.4 * v,
+                        if pal.cyber && st.mqtt_down { pal.today } else { pal.text },
+                        1.0,
+                        pango::Weight::Normal,
+                        UI_FONT,
+                        1.0,
+                    );
+                    *slot = Some(IndoorCache {
+                        key,
+                        surf,
+                        w: sw,
+                        margin,
+                    });
+                    built = true;
+                }
+            }
+            if !built {
+                *slot = None;
+            }
+        }
+        if let Some(c) = slot.as_ref() {
+            let x = rx - (c.w - c.margin);
+            cr.set_source_surface(&c.surf, x, y0).ok();
+            cr.paint().ok();
+            return;
+        }
+    }
+    draw_in_box(cr, &it, rx, y0 + y1, t_h, 6.0 * v, pal.text, 1.0, pango::Weight::Normal, num_font, 1.0);
+    draw_in_box(cr, &ih, rx, y0 + y2, h_h, 6.0 * v, pal.text, 1.0, pango::Weight::Normal, num_font, 1.0);
+    draw_in_box(
+        cr,
+        &label,
+        rx,
+        y0 + y3,
+        tsp_h,
+        2.4 * v,
+        if pal.cyber && st.mqtt_down { pal.today } else { pal.text },
+        1.0,
+        pango::Weight::Normal,
+        UI_FONT,
+        1.0,
+    );
+}
+
 fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
     let pal = palette(st);
     let num_font = if pal.cyber { MONO_FONT } else { UI_FONT };
@@ -1136,40 +1251,6 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
             0.0,
         );
     }
-
-    // 右上：环境温湿度（三等分均布）
-    let t_h = 6.0 * v;
-    let h_h = 6.0 * v;
-    let tsp_h = 2.4 * v;
-    let tsp_m = 0.8 * v;
-    let block = t_h + h_h + tsp_h;
-    let gap = ((card_h - block - tsp_m) / 4.0).max(0.0);
-    let rx = x0 + width - 1.6 * u;
-    let y1 = gap;
-    let y2 = y1 + t_h + gap;
-    let it = st.indoor_temp.clone().unwrap_or_else(|| "--°".into());
-    draw_in_box(cr, &it, rx, y0 + y1, t_h, 6.0 * v, pal.text, 1.0, pango::Weight::Normal, num_font, 1.0);
-    let ih = st.indoor_hum.clone().unwrap_or_else(|| "--%".into());
-    draw_in_box(cr, &ih, rx, y0 + y2, h_h, 6.0 * v, pal.text, 1.0, pango::Weight::Normal, num_font, 1.0);
-    let y3 = y2 + h_h + gap + tsp_m;
-    let label = match (&st.indoor_time, st.mqtt_down) {
-        (Some(t), true) => format!("{t} (断开)"),
-        (Some(t), false) => t.clone(),
-        (None, _) => "环境温湿度".to_string(),
-    };
-    draw_in_box(
-        cr,
-        &label,
-        rx,
-        y0 + y3,
-        tsp_h,
-        2.4 * v,
-        if pal.cyber && st.mqtt_down { pal.today } else { pal.text },
-        1.0,
-        pango::Weight::Normal,
-        UI_FONT,
-        1.0,
-    );
 
     // 底部：实时温度（line-height 1 盒子贴底）
     let big_cqh: f64 = big_temp_cqh();
