@@ -53,6 +53,8 @@ pub struct State {
     pub icons: HashMap<String, u32>,
     pub indoor_temp: Option<String>,
     pub indoor_hum: Option<String>,
+    /// 上次收到 MQTT 温湿度数据的时间 HH:MM:SS
+    pub indoor_time: Option<String>,
     pub indoor_seen: bool,
     pub mqtt_down: bool,
     pub selected: Option<String>,
@@ -62,6 +64,8 @@ pub struct State {
     pub upd_ready: bool,
     pub upd_busy: bool,
     pub upd_release: Option<update::Release>,
+    /// 赛博朋克风格（--cyber 预览用）
+    pub cyber: bool,
     /// 全屏雨雪特效（按当前天气自动启用）
     pub effect: effect::Effect,
     /// 由 --effect 强制指定时，忽略天气自动切换
@@ -198,6 +202,7 @@ fn make_state() -> State {
         icons,
         indoor_temp: None,
         indoor_hum: None,
+        indoor_time: None,
         indoor_seen: false,
         mqtt_down: false,
         selected: None,
@@ -207,6 +212,8 @@ fn make_state() -> State {
         upd_ready: false,
         upd_busy: false,
         upd_release: None,
+        // 当前阶段强制使用赛博主题；后续再接主题设置（可用 --classic 临时对照）
+        cyber: true,
         effect: effect::Effect::new(),
         effect_force: false,
         needs_anim: false,
@@ -278,6 +285,7 @@ fn shot(path: &str, w: i32, h: i32, dark: bool, with_data: bool) {
     install_icons_font();
     let mut st = make_state();
     st.theme_dark = dark;
+    st.cyber = !std::env::args().any(|a| a == "--classic");
     eprintln!("[shot] state ok");
     if let Some(k) = effect_arg(&std::env::args().collect::<Vec<_>>()) {
         st.effect.set_kind(k);
@@ -801,6 +809,9 @@ fn main() {
 
     eprintln!("[boot] life-panel {}", update::current_version());
     let st = Rc::new(RefCell::new(make_state()));
+    if args.iter().any(|a| a == "--classic") {
+        st.borrow_mut().cyber = false;
+    }
     // 强制天气特效（测试/截图用）：--effect rain|snow|sleet
     if let Some(kind) = effect_arg(&args) {
         let mut s = st.borrow_mut();
@@ -1124,6 +1135,13 @@ fn main() {
                 }
                 Msg::Mqtt(ev) => match ev {
                     mqtt::Event::Data { temp, hum } => {
+                        let now = now_local(s.offset_ms);
+                        s.indoor_time = Some(format!(
+                            "{:02}:{:02}:{:02}",
+                            now.hour(),
+                            now.minute(),
+                            now.second()
+                        ));
                         if let Some(t) = temp {
                             s.indoor_temp = Some(format!("{}°", t));
                         }
@@ -1154,6 +1172,7 @@ fn main() {
                     if mqtt_changed {
                         s.indoor_temp = None;
                         s.indoor_hum = None;
+                        s.indoor_time = None;
                         s.indoor_seen = false;
                         let gen = gen4.fetch_add(1, Ordering::SeqCst) + 1;
                         let tx = tx4.clone();
