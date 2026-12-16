@@ -256,8 +256,15 @@ fn parse_daily(root: &Value, w: &mut Weather) -> Result<(), String> {
         } else {
             fx.clone()
         };
+        // 前三天用「今天 / 明天 / 后天」，其余用周几
+        let week = match i {
+            0 => "今天".to_string(),
+            1 => "明天".to_string(),
+            2 => "后天".to_string(),
+            _ => crate::calendar::weekday_name(y, m, dd).to_string(),
+        };
         out.push(Day {
-            week: crate::calendar::weekday_name(y, m, dd).to_string(),
+            week,
             date,
             icon_day: s(d, "iconDay"),
             icon_night: s(d, "iconNight"),
