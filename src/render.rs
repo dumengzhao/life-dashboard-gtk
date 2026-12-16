@@ -936,6 +936,7 @@ fn draw_left_static(cr: &cairo::Context, g: &Geometry, st: &State, cache: &mut C
     let key = CalKey {
         w: g.rw.round() as i32,
         h: g.rh.round() as i32,
+        date: st.date,
         first: st.month.cells.first().map(|c| c.key.clone()).unwrap_or_default(),
         sel: st.selected.clone(),
     };
@@ -1155,6 +1156,8 @@ fn draw_left_dynamic(
 pub struct CalKey {
     w: i32,
     h: i32,
+    /// 跨天后「今天」高亮与农历信息会变，必须参与缓存键（同月首格不变）
+    date: (i32, i32, i32),
     first: String,
     sel: Option<String>,
 }
