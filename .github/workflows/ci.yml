@@ -47,7 +47,11 @@ jobs:
           test -s /tmp/shot.png
 
       - name: 冒烟：数据自检
-        run: ./target/release/life-panel --dump | head -5
+        # 不能直接接 head：管道提前关闭会触发 Rust println 的 broken pipe panic，
+        # 在 CI 的 pipefail 下会让整个 job 失败；先落文件再截取
+        run: |
+          ./target/release/life-panel --dump > /tmp/dump.txt
+          head -5 /tmp/dump.txt
 
       - name: 构建 AppImage
         run: ./packaging/build-appimage.sh

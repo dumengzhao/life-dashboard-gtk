@@ -1339,6 +1339,8 @@ fn main() {
     schedule_tick(st.clone(), area.clone(), tray_h.clone(), tray_last.clone(), fs.clone());
 
     // ---- 动画（赛博主温度流动渐变 / 雨雪特效 / 滚动文字） ----
+    // 每 66ms 推进一步；步长加大让霓虹渐变/滚动等动画更快（原 0.066）
+    const ANIM_STEP: f64 = 0.20;
     {
         let st = st.clone();
         let area = area.clone();
@@ -1352,14 +1354,14 @@ fn main() {
                     s.effect.set_size(a.width() as f64, a.height() as f64);
                     s.effect.update(0.066);
                     if s.cyber {
-                        s.anim += 0.066;
+                        s.anim += ANIM_STEP;
                     }
                     1
                 } else if s.cyber {
-                    s.anim += 0.066;
+                    s.anim += ANIM_STEP;
                     3
                 } else if s.needs_anim {
-                    s.anim += 0.066;
+                    s.anim += ANIM_STEP;
                     2
                 } else {
                     0

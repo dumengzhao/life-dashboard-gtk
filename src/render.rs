@@ -14,6 +14,12 @@ const MONTH_BG: (f64, f64, f64) = (150.0 / 255.0, 150.0 / 255.0, 150.0 / 255.0);
 const UI_FONT: &str = "Noto Sans CJK SC";
 /// 7 日天气卡片区高度（1% 内容宽为单位）；其余竖向空间留给小时折线与生肖
 const DAY7_H_U: f64 = 23.0;
+/// 小时折线与 7 日双折线统一线宽（u）：辉光 + 主笔迹
+const WAVE_LINE_GLOW_U: f64 = 0.70;
+const WAVE_LINE_W_U: f64 = 0.28;
+/// 三条折线（小时 / 7 日最高 / 7 日最低）的霓虹流动速度：
+/// 每单位 anim 固定推进的屏幕距离（u），不随折线宽度变化
+const WAVE_LINE_TRAVEL_U: f64 = 4.3;
 const MONO_FONT: &str = "Noto Sans Mono CJK SC";
 const ICON_FONT: &str = "qweather-icons";
 
@@ -1373,6 +1379,13 @@ fn icon_char(map: &HashMap<String, u32>, code: &str) -> Option<char> {
     map.get(code).and_then(|c| char::from_u32(*c))
 }
 
+/// 实心图标变体：和风图标字体给每个编号都有一套 `<code>-fill` 字形；
+/// 找不到时退回描边版，避免新图标码缺变体时整块空白。
+fn icon_char_fill(map: &HashMap<String, u32>, code: &str) -> Option<char> {
+    let fill_key = format!("{code}-fill");
+    icon_char(map, &fill_key).or_else(|| icon_char(map, code))
+}
+
 fn ink_width(cr: &cairo::Context, text: &str, size: f64, weight: pango::Weight, family: &str) -> f64 {
     ink_run(cr, text, size, weight, family).1
 }
@@ -1644,19 +1657,48 @@ fn draw_indoor_block(
     draw_indoor_text(cr, &label, rx, y0 + y3, tsp_h, 2.4 * v, c_lb, UI_FONT, 1.0);
 }
 
+/// 底部十二生肖区高度（u 为单位）：与 draw_right_static 的生肖布局一致
+fn zodiac_band_height(u: f64) -> f64 {
+    let z_pad_top = 1.0 * u;
+    let z_gap = 0.6 * u;
+    let z_border = 0.15 * u;
+    let z_font = 2.0 * u;
+    let z_item_h = z_font * 1.2 + 2.0 * 0.5 * u + 2.0 * z_border;
+    2.0 * z_pad_top + 2.0 * z_item_h + z_gap
+}
+
+/// 7 日预报区顶部 y：固定在生肖区上方（交换后位于小时走势下方）
+fn day7_band_top(g: &Geometry) -> f64 {
+    g.ry + g.rh - zodiac_band_height(g.u) - DAY7_H_U * g.u
+}
+
+/// 小时走势区顶部 y：紧接天气卡片（交换后位于 7 日预报上方）
+fn hourly_band_top(g: &Geometry) -> f64 {
+    g.ry + 20.0 * g.v
+}
+
+/// 小时走势的屏幕像素布局：
+/// - 顶部温度值固定一行（贴顶留边距）
+/// - 底部小时 + 天气文字固定一行（贴底留边距）
+/// - 中间全部留给温度折线与节点天气图标
 struct HourlyGeom {
     n: usize,
     col_w: f64,
-    vb_w: f64,
-    vb_h: f64,
-    k: f64,
-    bottom_pad: f64,
-    dmin: f64,
-    scale: f64,
-    chart_h: f64,
     start_x: f64,
-    start_y: f64,
-    item_h24: f64,
+    dmin: f64,
+    dmax: f64,
+    plot_top: f64,
+    plot_bottom: f64,
+    temp_y: f64,
+    temp_h: f64,
+    temp_size: f64,
+    icon_size: f64,
+    hour_y: f64,
+    hour_h: f64,
+    hour_size: f64,
+    desc_y: f64,
+    desc_h: f64,
+    desc_size: f64,
 }
 
 fn hourly_geom(g: &Geometry, st: &State) -> Option<HourlyGeom> {
@@ -1665,28 +1707,14 @@ fn hourly_geom(g: &Geometry, st: &State) -> Option<HourlyGeom> {
         return None;
     }
     let u = g.u;
-    let v = g.v;
     let x0 = g.rx + 40.3 * u;
-    let y0 = g.ry;
     let width = 100.0 * u - 40.3 * u;
-    let day7_y = y0 + 20.0 * v;
-    let day7_h = DAY7_H_U * u;
-    let z_pad_top = 1.0 * u;
-    let z_gap = 0.6 * u;
-    let z_border = 0.15 * u;
-    let z_font = 2.0 * u;
-    let z_item_h = z_font * 1.2 + 2.0 * 0.5 * u + 2.0 * z_border;
-    let zodiac_h = 2.0 * z_pad_top + 2.0 * z_item_h + z_gap;
-    let zo_y = y0 + g.rh - zodiac_h;
-    let h24_top = day7_y + day7_h;
-    let h24_h = (zo_y - h24_top).max(0.0);
+    let day7_y = day7_band_top(g);
+    let h24_top = hourly_band_top(g);
     let n = w.hourly.len();
     let col_w = 4.8 * u;
     let total_w = col_w * n as f64;
-    let vb_w = 576.0;
-    let k: f64 = 6.0;
-    let top_pad = 30.0;
-    let bottom_pad = 10.0;
+    let start_x = x0 + (width - total_w) / 2.0;
     let vals: Vec<f64> = w
         .hourly
         .iter()
@@ -1694,52 +1722,65 @@ fn hourly_geom(g: &Geometry, st: &State) -> Option<HourlyGeom> {
         .collect();
     let dmax = vals.iter().cloned().fold(f64::MIN, f64::max);
     let dmin = vals.iter().cloned().fold(f64::MAX, f64::min);
-    let item_h24 = 1.7 * u * 1.2 * 2.0 + 2.2 * u + 2.0 * 0.2 * u;
-    let scale = total_w / vb_w;
-    // 给 7 日区让出高度后，小时曲线按可用高度自动压缩纵向比例，避免挤到生肖区
-    let top_margin = 2.0 * u;
-    let avail_chart_h = (h24_h - top_margin - 0.4 * u - item_h24).max(2.0 * u);
-    let max_vb_h = avail_chart_h / scale;
-    let k_eff = if dmax > dmin {
-        let max_k = ((max_vb_h - top_pad - bottom_pad).max(1.0)) / (dmax - dmin);
-        k.min(max_k)
-    } else {
-        k
-    };
-    let vb_h = (dmax - dmin) * k_eff + top_pad + bottom_pad;
-    let chart_h = vb_h / vb_w * total_w;
-    let block_h = chart_h + 0.4 * u + item_h24;
-    // 折线容器不动，内容整体增加上边距
-    let content_top = h24_top + top_margin;
-    let content_h = (h24_h - top_margin).max(2.0 * u);
-    let start_y = content_top + ((content_h - block_h) / 2.0).max(0.0);
-    let start_x = x0 + (width - total_w) / 2.0;
+    // 上下留边距但不浪费；行高按 Pango 行框约 1.5x 字号估算
+    let edge_pad = 0.45 * u;
+    let temp_size = 1.5 * u;
+    let temp_h = temp_size * 1.5;
+    let icon_size = 1.8 * u;
+    let hour_size = 1.4 * u;
+    let hour_h = hour_size * 1.5;
+    let desc_size = 1.15 * u;
+    let desc_h = desc_size * 1.5;
+    let text_gap = 0.08 * u;
+    let gap = 0.22 * u;
+    let bottom_h = hour_h + text_gap + desc_h;
+    let temp_y = h24_top + edge_pad;
+    let bottom_bottom = day7_y - edge_pad;
+    let hour_y = bottom_bottom - bottom_h;
+    let desc_y = hour_y + hour_h + text_gap;
+    // 节点天气图标要完整放在温度行与底部行之间，再各留一点间隙
+    let mut plot_top = temp_y + temp_h + gap + icon_size * 0.5;
+    let mut plot_bottom = hour_y - gap - icon_size * 0.5;
+    if plot_bottom < plot_top {
+        let mid = (plot_top + plot_bottom) * 0.5;
+        plot_top = mid;
+        plot_bottom = mid;
+    }
     Some(HourlyGeom {
         n,
         col_w,
-        vb_w,
-        vb_h,
-        k: k_eff,
-        bottom_pad,
-        dmin,
-        scale,
-        chart_h,
         start_x,
-        start_y,
-        item_h24,
+        dmin,
+        dmax,
+        plot_top,
+        plot_bottom,
+        temp_y,
+        temp_h,
+        temp_size,
+        icon_size,
+        hour_y,
+        hour_h,
+        hour_size,
+        desc_y,
+        desc_h,
+        desc_size,
     })
 }
 
 fn hourly_points(hg: &HourlyGeom, w: &crate::weather::Weather) -> Vec<(f64, f64)> {
-    let col = hg.vb_w / hg.n as f64;
+    let span = hg.dmax - hg.dmin;
     w.hourly
         .iter()
         .enumerate()
         .map(|(j, h)| {
             let t = h.temp.parse::<f64>().unwrap_or(hg.dmin);
-            let cx = j as f64 * col + col / 2.0;
-            let cy = hg.vb_h - ((t - hg.dmin) * hg.k + hg.bottom_pad);
-            (cx, cy)
+            let x = hg.start_x + j as f64 * hg.col_w + hg.col_w / 2.0;
+            let y = if span.abs() < 1e-6 {
+                (hg.plot_top + hg.plot_bottom) / 2.0
+            } else {
+                hg.plot_bottom - (t - hg.dmin) / span * (hg.plot_bottom - hg.plot_top)
+            };
+            (x, y)
         })
         .collect()
 }
@@ -1767,13 +1808,27 @@ fn horizontal_wave_gradient(
     g
 }
 
-fn hourly_wave_gradient(
-    vb_w: f64,
+
+/// 三条折线共用：固定屏幕像素速度的横向波形渐变（同向、同速，不随线宽/线长变化）
+fn line_wave_gradient(
+    x_start: f64,
+    x_end: f64,
     anim: f64,
+    u: f64,
     c1: (f64, f64, f64),
     c2: (f64, f64, f64),
 ) -> cairo::LinearGradient {
-    horizontal_wave_gradient(0.0, vb_w, anim, 0.16, c1, c2)
+    let width = (x_end - x_start).abs().max(1.0);
+    let period = width * 0.5;
+    let span = period * 3.0;
+    let offset = (anim * WAVE_LINE_TRAVEL_U * u).rem_euclid(period);
+    let start = x_start.min(x_end) - offset;
+    let g = cairo::LinearGradient::new(start, 0.0, start + span, 0.0);
+    let colors = [c1, c2, c1, c2, c1, c2, c1];
+    for (i, c) in colors.iter().enumerate() {
+        g.add_color_stop_rgb(i as f64 / 6.0, c.0, c.1, c.2);
+    }
+    g
 }
 
 fn hourly_temp_color(pal: &Palette, j: usize) -> (f64, f64, f64) {
@@ -1796,7 +1851,38 @@ fn hourly_hour_color(pal: &Palette, j: usize) -> (f64, f64, f64) {
     }
 }
 
-/// 赛博小时折线：流动渐变笔迹 + 辉光 + 交替颜色节点（动态层逐帧绘制）
+/// 小时折线节点上的天气图标（取代原来的圆点）：实心变体按小时序号青/洋红交替。
+fn draw_hourly_point_icons(
+    cr: &cairo::Context,
+    hg: &HourlyGeom,
+    pts: &[(f64, f64)],
+    w: &crate::weather::Weather,
+    pal: &Palette,
+    st: &State,
+) {
+    let size = hg.icon_size;
+    let box_h = size * 1.2;
+    for (j, p) in pts.iter().enumerate() {
+        let Some(h) = w.hourly.get(j) else { continue };
+        let Some(ch) = icon_char_fill(&st.icons, &h.icon) else { continue };
+        draw_in_box(
+            cr,
+            &ch.to_string(),
+            p.0,
+            p.1 - box_h / 2.0,
+            box_h,
+            size,
+            hourly_temp_color(pal, j),
+            1.0,
+            pango::Weight::Normal,
+            ICON_FONT,
+            0.5,
+        );
+    }
+}
+
+
+/// 赛博小时折线：流动渐变笔迹 + 辉光 + 节点天气图标（动态层逐帧绘制）
 fn draw_hourly_line_dynamic(cr: &cairo::Context, g: &Geometry, st: &State) {
     let pal = palette(st);
     if !pal.cyber {
@@ -1815,33 +1901,32 @@ fn draw_hourly_line_dynamic(cr: &cairo::Context, g: &Geometry, st: &State) {
         return;
     }
     cr.save().ok();
-    cr.translate(hg.start_x, hg.start_y);
-    cr.scale(hg.scale, hg.scale);
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
     if pts.len() > 1 {
+        cr.new_path();
         cr.move_to(pts[0].0, pts[0].1);
         for p in &pts[1..] {
             cr.line_to(p.0, p.1);
         }
-        cr.set_line_width(7.0);
+        cr.set_line_width(WAVE_LINE_GLOW_U * g.u);
         set(cr, pal.accent, 0.18);
         cr.stroke_preserve().ok();
-        let grad = hourly_wave_gradient(hg.vb_w, st.anim, pal.accent, pal.today);
+        let grad = line_wave_gradient(
+            hg.start_x,
+            hg.start_x + hg.col_w * hg.n as f64,
+            st.anim,
+            g.u,
+            pal.accent,
+            pal.today,
+        );
         cr.set_source(&grad).ok();
-        cr.set_line_width(2.2);
+        cr.set_line_width(WAVE_LINE_W_U * g.u);
         cr.stroke().ok();
     }
-    for (j, p) in pts.iter().enumerate() {
-        // 圆点上下渐变：上=下方小时值颜色，下=上方温度值颜色
-        let top = hourly_hour_color(&pal, j);
-        let bot = hourly_temp_color(&pal, j);
-        let grad = cairo::LinearGradient::new(p.0, p.1 - 5.0, p.0, p.1 + 5.0);
-        grad.add_color_stop_rgb(0.0, top.0, top.1, top.2);
-        grad.add_color_stop_rgb(1.0, bot.0, bot.1, bot.2);
-        cr.set_source(&grad).ok();
-        cr.arc(p.0, p.1, 5.0, 0.0, std::f64::consts::TAU);
-        cr.fill().ok();
-    }
     cr.restore().ok();
+    // 节点不画圆点，改为该小时天气图标（实心，青/洋红交替）
+    draw_hourly_point_icons(cr, &hg, &pts, w, &pal, st);
 }
 
 /// 小时折线动态区域的屏幕脏矩形（供主循环局部重绘）
@@ -1857,14 +1942,13 @@ pub fn hourly_line_dirty_rect(g: &Geometry, st: &State) -> Option<(i32, i32, i32
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     for (px, py) in pts {
-        let cx = hg.start_x + px * hg.scale;
-        let cy = hg.start_y + py * hg.scale;
-        min_x = min_x.min(cx);
-        max_x = max_x.max(cx);
-        min_y = min_y.min(cy);
-        max_y = max_y.max(cy);
+        min_x = min_x.min(px);
+        max_x = max_x.max(px);
+        min_y = min_y.min(py);
+        max_y = max_y.max(py);
     }
-    let pad = 16.0;
+    // 节点上放天气图标，比原来的圆点大一圈，脏矩形留足边距（含辉光）
+    let pad = hg.icon_size * 0.5 + 0.7 * g.u;
     Some((
         (min_x - pad) as i32,
         (min_y - pad) as i32,
@@ -1878,24 +1962,34 @@ struct Day7Geom {
     centers: Vec<f64>,
     lows: Vec<Option<f64>>,
     highs: Vec<Option<f64>>,
-    all_min: f64,
-    all_max: f64,
-    y_top: f64,
-    y_bot: f64,
-    dot_r: f64,
+    high_min: f64,
+    high_max: f64,
+    low_min: f64,
+    low_max: f64,
+    y_high_top: f64,
+    y_high_bot: f64,
+    y_low_top: f64,
+    y_low_bot: f64,
+    icon_size: f64,
     label_size: f64,
     label_box_h: f64,
     label_gap: f64,
 }
 
 impl Day7Geom {
-    fn map_y(&self, t: f64) -> f64 {
-        let span = self.all_max - self.all_min;
+    fn map_lane(t: f64, min: f64, max: f64, top: f64, bot: f64) -> f64 {
+        let span = max - min;
         if span.abs() < 1e-6 {
-            (self.y_top + self.y_bot) / 2.0
+            (top + bot) / 2.0
         } else {
-            self.y_bot - (t - self.all_min) / span * (self.y_bot - self.y_top)
+            bot - (t - min) / span * (bot - top)
         }
+    }
+    fn map_y_high(&self, t: f64) -> f64 {
+        Self::map_lane(t, self.high_min, self.high_max, self.y_high_top, self.y_high_bot)
+    }
+    fn map_y_low(&self, t: f64) -> f64 {
+        Self::map_lane(t, self.low_min, self.low_max, self.y_low_top, self.y_low_bot)
     }
 }
 
@@ -1907,14 +2001,12 @@ fn day7_geom(g: &Geometry, st: &State) -> Option<Day7Geom> {
         return None;
     }
     let u = g.u;
-    let v = g.v;
     let x0 = g.rx + 40.3 * u;
-    let y0 = g.ry;
     let width = 100.0 * u - 40.3 * u;
-    let day7_y = y0 + 20.0 * v;
+    let day7_y = day7_band_top(g);
     let day7_h = DAY7_H_U * u;
     let pad_x = 0.5 * u;
-    let pad_y = 0.7 * u;
+    let pad_y = 0.0;
     let gap = 0.2 * u;
     let item_w = (width - 2.0 * pad_x - 6.0 * gap) / 7.0;
     let item_h = day7_h - 2.0 * pad_y;
@@ -1923,45 +2015,57 @@ fn day7_geom(g: &Geometry, st: &State) -> Option<Day7Geom> {
     let week_band = 1.70 * u;
     let date_band = 1.70 * u;
     let y_date = y_week + week_band;
-    let y_day_icon = y_date + date_band + 0.25 * u;
-    let icon_band = 2.35 * u;
-    let y_day_text = y_day_icon + icon_band + 0.05 * u;
     let text_band = 1.75 * u;
-    let top_end = y_day_text + text_band;
-    let y_night_icon = item_h - ib - 0.35 * u - icon_band;
-    let y_night_text = y_night_icon - 0.05 * u - text_band;
-    let middle_top_rel = top_end + 0.25 * u;
+    // 折线节点已有天气图标，卡片上下的日/夜大图标去掉，空间让给中间折线
+    let y_day_text = y_date + date_band + 0.10 * u;
+    let y_night_text = item_h - ib - 0.35 * u - text_band;
+    let middle_top_rel = y_day_text + text_band + 0.25 * u;
     let middle_bottom_rel = y_night_text - 0.25 * u;
     let card_top = day7_y + pad_y;
     let mid_top = card_top + middle_top_rel;
     let mid_bot = card_top + middle_bottom_rel;
-    let dot_r = 0.22 * u;
-    let label_size = 1.35 * u;
-    let label_box_h = 1.35 * u;
+    let icon_size = 1.8 * u;
+    let label_size = 1.65 * u;
+    let label_box_h = 1.65 * u;
     let label_gap = 0.10 * u;
-    let pad = label_box_h + label_gap + dot_r + 0.10 * u;
-    let y_top = mid_top + pad;
-    let y_bot = (mid_bot - pad).max(y_top + 0.4 * u);
+    let label_clear = label_box_h + label_gap + icon_size * 0.5;
+    // 最高温、最低温各占独立纵向轨道，中间至少留出一个图标高 + 间隙，
+    // 这样即使某天温差很小，两枚天气图标也不会叠在一起
+    let lane_gap = 0.30 * u;
+    let min_center_sep = icon_size + lane_gap;
+    let y_high_top = mid_top + label_clear;
+    let y_low_bot = mid_bot - label_clear;
+    let avail = (y_low_bot - y_high_top - min_center_sep).max(0.0);
+    let lane_span = avail / 2.0;
+    let y_high_bot = y_high_top + lane_span;
+    let y_low_top = y_low_bot - lane_span;
     let mut lows: Vec<Option<f64>> = Vec::with_capacity(n7);
     let mut highs: Vec<Option<f64>> = Vec::with_capacity(n7);
-    let mut all_min = f64::INFINITY;
-    let mut all_max = f64::NEG_INFINITY;
+    let mut high_min = f64::INFINITY;
+    let mut high_max = f64::NEG_INFINITY;
+    let mut low_min = f64::INFINITY;
+    let mut low_max = f64::NEG_INFINITY;
     for d in w.daily.iter().take(7) {
         let lo = d.tmin.trim().parse::<f64>().ok();
         let hi = d.tmax.trim().parse::<f64>().ok();
-        if let Some(v) = lo {
-            all_min = all_min.min(v);
-            all_max = all_max.max(v);
-        }
         if let Some(v) = hi {
-            all_min = all_min.min(v);
-            all_max = all_max.max(v);
+            high_min = high_min.min(v);
+            high_max = high_max.max(v);
+        }
+        if let Some(v) = lo {
+            low_min = low_min.min(v);
+            low_max = low_max.max(v);
         }
         lows.push(lo);
         highs.push(hi);
     }
-    if !all_min.is_finite() || !all_max.is_finite() {
-        return None;
+    if !high_min.is_finite() {
+        high_min = 0.0;
+        high_max = 0.0;
+    }
+    if !low_min.is_finite() {
+        low_min = 0.0;
+        low_max = 0.0;
     }
     let centers: Vec<f64> = (0..n7)
         .map(|i| x0 + pad_x + i as f64 * (item_w + gap) + item_w / 2.0)
@@ -1970,15 +2074,77 @@ fn day7_geom(g: &Geometry, st: &State) -> Option<Day7Geom> {
         centers,
         lows,
         highs,
-        all_min,
-        all_max,
-        y_top,
-        y_bot,
-        dot_r,
+        high_min,
+        high_max,
+        low_min,
+        low_max,
+        y_high_top,
+        y_high_bot,
+        y_low_top,
+        y_low_bot,
+        icon_size,
         label_size,
         label_box_h,
         label_gap,
     })
+}
+
+fn day7_icon_color(pal: &Palette, i: usize) -> (f64, f64, f64) {
+    if i.is_multiple_of(2) {
+        pal.accent
+    } else {
+        pal.today
+    }
+}
+
+/// 7 日双折线节点的天气图标：最高温节点放日间图标、最低温节点放夜间图标（实心，青/洋红按天交替）。
+fn draw_day7_point_icons(cr: &cairo::Context, hg: &Day7Geom, pal: &Palette, st: &State) {
+    let Some(w) = st.weather.as_ref() else { return };
+    let size = hg.icon_size;
+    let box_h = size * 1.2;
+    for (i, d) in w.daily.iter().take(7).enumerate() {
+        if i >= hg.centers.len() {
+            break;
+        }
+        let cx = hg.centers[i];
+        let color = day7_icon_color(pal, i);
+        if let Some(ch) = icon_char_fill(&st.icons, &d.icon_day) {
+            if let Some(Some(t)) = hg.highs.get(i) {
+                let y = hg.map_y_high(*t);
+                draw_in_box(
+                    cr,
+                    &ch.to_string(),
+                    cx,
+                    y - box_h / 2.0,
+                    box_h,
+                    size,
+                    color,
+                    1.0,
+                    pango::Weight::Normal,
+                    ICON_FONT,
+                    0.5,
+                );
+            }
+        }
+        if let Some(ch) = icon_char_fill(&st.icons, &d.icon_night) {
+            if let Some(Some(t)) = hg.lows.get(i) {
+                let y = hg.map_y_low(*t);
+                draw_in_box(
+                    cr,
+                    &ch.to_string(),
+                    cx,
+                    y - box_h / 2.0,
+                    box_h,
+                    size,
+                    color,
+                    1.0,
+                    pango::Weight::Normal,
+                    ICON_FONT,
+                    0.5,
+                );
+            }
+        }
+    }
 }
 
 /// 7 日双折线动态区域脏矩形
@@ -1986,11 +2152,12 @@ pub fn day7_lines_dirty_rect(g: &Geometry, st: &State) -> Option<(i32, i32, i32,
     let hg = day7_geom(g, st)?;
     let first = *hg.centers.first()?;
     let last = *hg.centers.last()?;
-    let pad = 16.0;
-    let min_x = first.min(last) - pad;
-    let max_x = first.max(last) + pad;
-    let min_y = hg.y_top - pad;
-    let max_y = hg.y_bot + pad;
+    let pad_x = hg.icon_size * 0.6 + 0.3 * g.u;
+    let pad_y = hg.icon_size * 0.5 + 0.4 * g.u;
+    let min_x = first.min(last) - pad_x;
+    let max_x = first.max(last) + pad_x;
+    let min_y = hg.y_high_top - pad_y;
+    let max_y = hg.y_low_bot + pad_y;
     Some((
         min_x as i32,
         min_y as i32,
@@ -1999,7 +2166,7 @@ pub fn day7_lines_dirty_rect(g: &Geometry, st: &State) -> Option<(i32, i32, i32,
     ))
 }
 
-/// 7 日最高/最低温双折线动态绘制：青↔洋红横向流动渐变 + 垂直双色渐变节点
+/// 7 日最高/最低温双折线动态绘制：青↔洋红横向流动渐变 + 节点天气图标
 fn draw_day7_lines_dynamic(cr: &cairo::Context, g: &Geometry, st: &State) {
     let pal = palette(st);
     if !pal.cyber {
@@ -2014,21 +2181,17 @@ fn draw_day7_lines_dynamic(cr: &cairo::Context, g: &Geometry, st: &State) {
     }
     let x_first = hg.centers[0];
     let x_last = *hg.centers.last().unwrap_or(&x_first);
-    let grad_high =
-        horizontal_wave_gradient(x_first, x_last, st.anim, 0.16, pal.accent, pal.today);
-    let grad_low =
-        horizontal_wave_gradient(x_first, x_last, -st.anim, 0.16, pal.accent, pal.today);
-    let draw_series = |vals: &[Option<f64>],
-                       grad: &cairo::LinearGradient,
-                       dot_top: (f64, f64, f64),
-                       dot_bot: (f64, f64, f64)| {
+    // 两条 7 日折线与小时折线使用同一波形速度与方向
+    let grad_high = line_wave_gradient(x_first, x_last, st.anim, g.u, pal.accent, pal.today);
+    let grad_low = line_wave_gradient(x_first, x_last, st.anim, g.u, pal.accent, pal.today);
+    let draw_series = |vals: &[Option<f64>], grad: &cairo::LinearGradient, high: bool| {
         let mut has_any = false;
         let mut prev = false;
         cr.new_path();
         for (i, v) in vals.iter().enumerate() {
             if let Some(t) = v {
                 let x = hg.centers[i];
-                let y = hg.map_y(*t);
+                let y = if high { hg.map_y_high(*t) } else { hg.map_y_low(*t) };
                 if prev {
                     cr.line_to(x, y);
                 } else {
@@ -2045,29 +2208,18 @@ fn draw_day7_lines_dynamic(cr: &cairo::Context, g: &Geometry, st: &State) {
             cr.set_line_cap(cairo::LineCap::Round);
             cr.set_line_join(cairo::LineJoin::Round);
             set(cr, pal.select, 0.16);
-            cr.set_line_width(0.45 * g.u);
+            cr.set_line_width(WAVE_LINE_GLOW_U * g.u);
             cr.stroke_preserve().ok();
             cr.set_source(grad).ok();
-            cr.set_line_width(0.14 * g.u);
+            cr.set_line_width(WAVE_LINE_W_U * g.u);
             cr.stroke().ok();
             cr.restore().ok();
         }
-        for (i, v) in vals.iter().enumerate() {
-            if let Some(t) = v {
-                let x = hg.centers[i];
-                let y = hg.map_y(*t);
-                let dg = cairo::LinearGradient::new(x, y - hg.dot_r, x, y + hg.dot_r);
-                dg.add_color_stop_rgb(0.0, dot_top.0, dot_top.1, dot_top.2);
-                dg.add_color_stop_rgb(1.0, dot_bot.0, dot_bot.1, dot_bot.2);
-                cr.set_source(&dg).ok();
-                cr.arc(x, y, hg.dot_r, 0.0, std::f64::consts::TAU);
-                cr.fill().ok();
-            }
-        }
     };
-    // 上折线（最高温）：节点上青下洋红；下折线（最低温）：节点上洋红下青
-    draw_series(&hg.lows, &grad_low, pal.today, pal.accent);
-    draw_series(&hg.highs, &grad_high, pal.accent, pal.today);
+    // 节点不画圆点，改放对应日/夜天气图标
+    draw_series(&hg.lows, &grad_low, false);
+    draw_series(&hg.highs, &grad_high, true);
+    draw_day7_point_icons(cr, &hg, &pal, st);
 }
 
 fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
@@ -2081,13 +2233,6 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
 
     // ---- 天气卡片 20cqh ----
     let card_h = 20.0 * v;
-    if pal.cyber {
-        // 天气卡片细霓虹 HUD 边框
-        round_rect(cr, x0 + 0.15 * u, y0 + 0.35 * v, width - 0.45 * u, card_h - 0.7 * v, 1.0 * u);
-        cr.set_source_rgba(0.0, 0.93, 1.0, 0.16);
-        cr.set_line_width(0.16 * u);
-        cr.stroke().ok();
-    }
     let empty_wx = crate::weather::Weather::default();
     let w = st.weather.as_ref().unwrap_or(&empty_wx);
 
@@ -2271,17 +2416,14 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
         );
     }
 
-    // ---- 7 日预报 ----
-    let day7_y = y0 + card_h;
+    // ---- 7 日预报（交换后位于小时走势下方、生肖上方） ----
+    let zodiac_h = zodiac_band_height(u);
+    let zo_y = y0 + g.rh - zodiac_h;
+    let day7_y = zo_y - DAY7_H_U * u;
     let day7_h = DAY7_H_U * u;
-    set(cr, if pal.cyber { pal.accent } else { WHITE }, if pal.cyber { 0.42 } else { 0.5 });
-    cr.rectangle(x0, day7_y, width, 0.1 * u);
-    cr.fill().ok();
-    cr.rectangle(x0, day7_y + day7_h - 0.1 * u, width, 0.1 * u);
-    cr.fill().ok();
 
     let pad_x = 0.5 * u;
-    let pad_y = 0.7 * u;
+    let pad_y = 0.0;
     let gap = 0.2 * u;
     let item_w = (width - 2.0 * pad_x - 6.0 * gap) / 7.0;
     let item_h = day7_h - 2.0 * pad_y;
@@ -2290,19 +2432,15 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
     let ih = item_h - 2.0 * ib;
     let week_size = 1.6 * u;
     let date_size = 1.6 * u;
-    let icon2 = 2.2 * u;
     let text_size2 = 1.5 * u;
-    // 卡片纵向分区：星期/日期/日间图标/日间文字 —— 中间折线区 —— 夜间文字/夜间图标
+    // 卡片纵向分区：星期/日期/日间文字 —— 中间折线区（节点带天气图标）—— 夜间文字
     let y_week = ib + 0.35 * u;
     let week_band = 1.70 * u;
     let date_band = 1.70 * u;
     let y_date = y_week + week_band;
-    let y_day_icon = y_date + date_band + 0.25 * u;
-    let icon_band = 2.35 * u;
-    let y_day_text = y_day_icon + icon_band + 0.05 * u;
     let text_band = 1.75 * u;
-    let y_night_icon = item_h - ib - 0.35 * u - icon_band;
-    let y_night_text = y_night_icon - 0.05 * u - text_band;
+    let y_day_text = y_date + date_band + 0.10 * u;
+    let y_night_text = item_h - ib - 0.35 * u - text_band;
 
     for (i, d) in w.daily.iter().enumerate().take(7) {
         let ix = x0 + pad_x + i as f64 * (item_w + gap);
@@ -2311,7 +2449,7 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
             round_rect(cr, ix, iy, item_w, item_h, 1.5 * u);
             cr.set_source_rgba(0.025, 0.012, 0.085, 0.48);
             cr.fill().ok();
-            // 边框上下渐变：第一天（偶数）上=第一种色→下=第二种色，次日反转
+            // 卡片边框：上下渐变，第一天（偶数）上=青→下=洋红，次日反转
             let (top_col, bot_col) = if i.is_multiple_of(2) {
                 (pal.accent, pal.today)
             } else {
@@ -2332,6 +2470,11 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
         }
 
         let cx = ix + item_w / 2.0;
+        // 星期/日期/天气三色随天轮换，避免整排都是同一种颜色
+        let swatch = [pal.accent, pal.today, pal.select];
+        let week_color = swatch[i % 3];
+        let date_color = swatch[(i + 1) % 3];
+        let weather_color = swatch[(i + 2) % 3];
         // 卡片内容裁剪到边框内
         cr.save().ok();
         cr.rectangle(ix + ib, iy + ib, iw, ih);
@@ -2343,7 +2486,7 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
             iy + y_week,
             week_band,
             week_size,
-            pal.text,
+            week_color,
             1.0,
             pango::Weight::Normal,
             UI_FONT,
@@ -2356,27 +2499,12 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
             iy + y_date,
             date_band,
             date_size,
-            if pal.cyber { pal.accent } else { pal.text },
+            date_color,
             1.0,
             pango::Weight::Normal,
             num_font,
             0.5,
         );
-        if let Some(ch) = icon_char(&st.icons, &d.icon_day) {
-            draw_in_box(
-                cr,
-                &ch.to_string(),
-                cx,
-                iy + y_day_icon,
-                icon_band,
-                icon2,
-                pal.text,
-                1.0,
-                pango::Weight::Normal,
-                ICON_FONT,
-                0.5,
-            );
-        }
         draw_in_box(
             cr,
             &d.text_day,
@@ -2384,7 +2512,7 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
             iy + y_day_text,
             text_band,
             text_size2,
-            pal.text,
+            weather_color,
             1.0,
             pango::Weight::Normal,
             UI_FONT,
@@ -2397,27 +2525,12 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
             iy + y_night_text,
             text_band,
             text_size2,
-            pal.text,
+            weather_color,
             1.0,
             pango::Weight::Normal,
             UI_FONT,
             0.5,
         );
-        if let Some(ch) = icon_char(&st.icons, &d.icon_night) {
-            draw_in_box(
-                cr,
-                &ch.to_string(),
-                cx,
-                iy + y_night_icon,
-                icon_band,
-                icon2,
-                pal.text,
-                1.0,
-                pango::Weight::Normal,
-                ICON_FONT,
-                0.5,
-            );
-        }
         cr.restore().ok();
     }
 
@@ -2426,15 +2539,15 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
         let low_label_color = if pal.cyber { pal.accent } else { WHITE };
         let high_label_color = if pal.cyber { pal.today } else { WHITE };
         if !pal.cyber {
-            // 经典模式：静态白色折线 + 圆点
-            let draw_static = |vals: &[Option<f64>]| {
+            // 经典模式：静态白色折线 + 节点天气图标
+            let draw_static = |vals: &[Option<f64>], high: bool| {
                 let mut has_any = false;
                 let mut prev = false;
                 cr.new_path();
                 for (i, v) in vals.iter().enumerate() {
                     if let Some(t) = v {
                         let x = hg7.centers[i];
-                        let y = hg7.map_y(*t);
+                        let y = if high { hg7.map_y_high(*t) } else { hg7.map_y_low(*t) };
                         if prev {
                             cr.line_to(x, y);
                         } else {
@@ -2448,19 +2561,14 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
                 }
                 if has_any {
                     set(cr, WHITE, 1.0);
-                    cr.set_line_width(0.14 * u);
+                    cr.set_line_width(WAVE_LINE_W_U * u);
                     cr.stroke().ok();
                 }
-                for (i, v) in vals.iter().enumerate() {
-                    if let Some(t) = v {
-                        set(cr, WHITE, 1.0);
-                        cr.arc(hg7.centers[i], hg7.map_y(*t), hg7.dot_r, 0.0, std::f64::consts::TAU);
-                        cr.fill().ok();
-                    }
-                }
             };
-            draw_static(&hg7.lows);
-            draw_static(&hg7.highs);
+            draw_static(&hg7.lows, false);
+            draw_static(&hg7.highs, true);
+            // 节点不画圆点，改放对应日/夜天气图标
+            draw_day7_point_icons(cr, &hg7, &pal, st);
         }
         // 上折线（最高温）上方显示温度，下折线（最低温）下方显示温度
         for (i, d) in w.daily.iter().take(7).enumerate() {
@@ -2470,12 +2578,12 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
             let cx = hg7.centers[i];
             if let Some(Some(t)) = hg7.highs.get(i) {
                 let text = format!("{}°", d.tmax.trim());
-                let y = hg7.map_y(*t);
+                let y = hg7.map_y_high(*t);
                 draw_in_box(
                     cr,
                     &text,
                     cx,
-                    y - hg7.dot_r - hg7.label_gap - hg7.label_box_h,
+                    y - hg7.icon_size * 0.5 - hg7.label_gap - hg7.label_box_h,
                     hg7.label_box_h,
                     hg7.label_size,
                     high_label_color,
@@ -2487,12 +2595,12 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
             }
             if let Some(Some(t)) = hg7.lows.get(i) {
                 let text = format!("{}°", d.tmin.trim());
-                let y = hg7.map_y(*t);
+                let y = hg7.map_y_low(*t);
                 draw_in_box(
                     cr,
                     &text,
                     cx,
-                    y + hg7.dot_r + hg7.label_gap,
+                    y + hg7.icon_size * 0.5 + hg7.label_gap,
                     hg7.label_box_h,
                     hg7.label_size,
                     low_label_color,
@@ -2512,8 +2620,6 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
     let z_border = 0.15 * u;
     let z_font = 2.0 * u;
     let z_item_h = z_font * 1.2 + 2.0 * 0.5 * u + 2.0 * z_border;
-    let zodiac_h = 2.0 * z_pad_top + 2.0 * z_item_h + z_gap;
-    let zo_y = y0 + g.rh - zodiac_h;
     let z_w = width - 2.0 * z_pad_x;
     let z_col = (z_w - 5.0 * z_gap) / 6.0;
     let names = crate::calendar::ZODIAC;
@@ -2560,60 +2666,94 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
         );
     }
 
-    // ---- 12 小时走势 ----
-    let h24_clip_top = day7_y + day7_h;
-    let h24_clip_h = (zo_y - h24_clip_top).max(0.0);
+    // ---- 12 小时走势（交换后位于天气卡与 7 日预报之间） ----
+    let h24_clip_top = hourly_band_top(g);
+    let h24_clip_h = (day7_y - h24_clip_top).max(0.0);
     cr.save().ok();
     cr.rectangle(x0, h24_clip_top, width, h24_clip_h);
     cr.clip();
     if let Some(hg) = hourly_geom(g, st) {
         let pts = hourly_points(&hg, w);
-        // 折线 / 节点（赛博主题的动态渐变折线与节点在动态层绘制）
-        cr.save().ok();
-        cr.translate(hg.start_x, hg.start_y);
-        cr.scale(hg.scale, hg.scale);
-        if !pal.cyber && pts.len() > 1 {
-            cr.move_to(pts[0].0, pts[0].1);
-            for p in &pts[1..] {
-                cr.line_to(p.0, p.1);
-            }
-            cr.set_line_width(2.0);
-            set(cr, WHITE, 1.0);
-            cr.stroke().ok();
-        }
-        for (j, p) in pts.iter().enumerate() {
-            if !pal.cyber {
-                set(cr, WHITE, 1.0);
-                cr.arc(p.0, p.1, 5.0, 0.0, std::f64::consts::TAU);
-                cr.fill().ok();
-            }
-            let t = w.hourly.get(j).map(|h| h.temp.clone()).unwrap_or_default();
-            let l = layout(cr, &format!("{}°", t), 20.0, pango::Weight::Normal, num_font);
-            let (lw, lh) = l.pixel_size();
-            set(cr, hourly_temp_color(&pal, j), 1.0);
-            cr.move_to(p.0 - lw as f64 / 2.0, p.1 - 12.0 - lh as f64);
-            pangocairo::functions::show_layout(cr, &l);
-        }
-        cr.restore().ok();
-
-        // 每小时项
-        let row_y = hg.start_y + hg.chart_h + 0.4 * u;
+        // 顶部温度值：固定一行贴顶（留边距），不再跟着节点浮动
         for (j, h) in w.hourly.iter().enumerate() {
             let cx = hg.start_x + j as f64 * hg.col_w + hg.col_w / 2.0;
-            // 每小时列各自裁剪
-            cr.save().ok();
-            cr.rectangle(hg.start_x + j as f64 * hg.col_w, row_y, hg.col_w, hg.item_h24);
-            cr.clip();
-            let (_, th1) = text_size(cr, "00H", 1.7 * u, pango::Weight::Normal, UI_FONT);
-            let (_, ih2) = text_size(cr, "x", 2.2 * u, pango::Weight::Normal, ICON_FONT);
-            let mut yy = row_y;
-            draw_text(cr, &h.hour, cx, yy, 1.7 * u, hourly_hour_color(&pal, j), 1.0, pango::Weight::Normal, num_font, 0.5);
-            yy += th1;
-            if let Some(ch) = icon_char(&st.icons, &h.icon) {
-                draw_text(cr, &ch.to_string(), cx, yy + 0.2 * u, 2.2 * u, pal.text, 1.0, pango::Weight::Normal, ICON_FONT, 0.5);
+            let text = format!("{}°", h.temp);
+            draw_in_box(
+                cr,
+                &text,
+                cx,
+                hg.temp_y,
+                hg.temp_h,
+                hg.temp_size,
+                hourly_temp_color(&pal, j),
+                1.0,
+                pango::Weight::Normal,
+                num_font,
+                0.5,
+            );
+        }
+        if !pal.cyber {
+            // 经典主题静态绘制：折线 + 节点天气图标
+            if pts.len() > 1 {
+                cr.new_path();
+                cr.move_to(pts[0].0, pts[0].1);
+                for p in &pts[1..] {
+                    cr.line_to(p.0, p.1);
+                }
+                cr.set_line_cap(cairo::LineCap::Round);
+                cr.set_line_join(cairo::LineJoin::Round);
+                cr.set_line_width(WAVE_LINE_W_U * u);
+                set(cr, WHITE, 1.0);
+                cr.stroke().ok();
             }
-            yy += ih2 + 0.4 * u;
-            draw_text(cr, &h.text, cx, yy, 1.7 * u, pal.text, 1.0, pango::Weight::Normal, UI_FONT, 0.5);
+            draw_hourly_point_icons(cr, &hg, &pts, w, &pal, st);
+        }
+        // 底部：小时 + 天气文字（图标已上移到折线节点），贴底留边距
+        for (j, h) in w.hourly.iter().enumerate() {
+            let col_x = hg.start_x + j as f64 * hg.col_w;
+            let cx = col_x + hg.col_w / 2.0;
+            cr.save().ok();
+            cr.rectangle(col_x, hg.hour_y, hg.col_w, hg.hour_h + 0.08 * u + hg.desc_h);
+            cr.clip();
+            draw_in_box(
+                cr,
+                &h.hour,
+                cx,
+                hg.hour_y,
+                hg.hour_h,
+                hg.hour_size,
+                hourly_hour_color(&pal, j),
+                1.0,
+                pango::Weight::Normal,
+                num_font,
+                0.5,
+            );
+            // 底部天气文字逐小时换色：紫/金交替（经典主题紫/蓝），始终不同于
+            // 顶部温度（青/洋红交替）与小时标签（洋红/青交替）
+            let desc_color = if pal.cyber {
+                if j.is_multiple_of(2) {
+                    pal.select
+                } else {
+                    (1.0, 0.72, 0.25)
+                }
+            } else if j.is_multiple_of(2) {
+                pal.select
+            } else {
+                pal.accent
+            };
+            draw_in_box(
+                cr,
+                &h.text,
+                cx,
+                hg.desc_y,
+                hg.desc_h,
+                hg.desc_size,
+                desc_color,
+                1.0,
+                pango::Weight::Normal,
+                UI_FONT,
+                0.5,
+            );
             cr.restore().ok();
         }
     }
