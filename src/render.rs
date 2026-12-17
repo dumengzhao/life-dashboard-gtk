@@ -1933,7 +1933,8 @@ fn hourly_geom(g: &Geometry, st: &State) -> Option<HourlyGeom> {
     let icon_size = 1.8 * u;
     let hour_size = 1.4 * u;
     let hour_h = hour_size * 1.5;
-    let desc_size = 1.15 * u;
+    // 底部天气文字调大（连续相同的只显示一次，见下方绘制循环）
+    let desc_size = 1.45 * u;
     let desc_h = desc_size * 1.5;
     let text_gap = 0.08 * u;
     let gap = 0.22 * u;
@@ -2912,7 +2913,10 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
             }
             draw_hourly_point_icons(cr, &hg, &pts, w, &pal, st);
         }
-        // 底部：小时 + 天气文字（图标已上移到折线节点），贴底留边距
+        // 底部：小时 + 天气文字（图标已上移到折线节点），贴底留边距。
+        // 连续相同的天气只显示第一列（阴、阴、阴 → 阴、空、空），切换时才显示下一段。
+        let mut last_desc = String::new();
+        let mut desc_run = 0usize;
         for (j, h) in w.hourly.iter().enumerate() {
             let col_x = hg.start_x + j as f64 * hg.col_w;
             let cx = col_x + hg.col_w / 2.0;
@@ -2932,32 +2936,51 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
                 num_font,
                 0.5,
             );
-            // 底部天气文字逐小时换色：紫/金交替（经典主题紫/蓝），始终不同于
-            // 顶部温度（青/洋红交替）与小时标签（洋红/青交替）
-            let desc_color = if pal.cyber {
-                if j.is_multiple_of(2) {
+            if last_desc != h.text {
+                // 底部天气文字按显示出的天气段交替着色：紫/金（经典主题紫/蓝），
+                // 空白列不占色序，始终不同于顶部温度与小时标签的颜色
+                let desc_color = if pal.cyber {
+                    if desc_run.is_multiple_of(2) {
+                        pal.select
+                    } else {
+                        (1.0, 0.72, 0.25)
+                    }
+                } else if desc_run.is_multiple_of(2) {
                     pal.select
                 } else {
-                    (1.0, 0.72, 0.25)
-                }
-            } else if j.is_multiple_of(2) {
-                pal.select
-            } else {
-                pal.accent
-            };
-            draw_in_box(
-                cr,
-                &h.text,
-                cx,
-                hg.desc_y,
-                hg.desc_h,
-                hg.desc_size,
-                desc_color,
-                1.0,
-                pango::Weight::Normal,
-                UI_FONT,
-                0.5,
-            );
+                    pal.accent
+                };
+                // 放大后的 4 字以上长天气（如「雷阵雨伴有冰雹」）按列宽缩到放得下，
+                // 常规 1~3 字保持放大字号
+                let max_desc_w = hg.col_w - 0.30 * u;
+                let (tw, _) = text_size(
+                    cr,
+                    &h.text,
+                    hg.desc_size,
+                    pango::Weight::Normal,
+                    UI_FONT,
+                );
+                let desc_size = if tw > max_desc_w && tw > 0.0 {
+                    hg.desc_size * max_desc_w / tw
+                } else {
+                    hg.desc_size
+                };
+                draw_in_box(
+                    cr,
+                    &h.text,
+                    cx,
+                    hg.desc_y,
+                    hg.desc_h,
+                    desc_size,
+                    desc_color,
+                    1.0,
+                    pango::Weight::Normal,
+                    UI_FONT,
+                    0.5,
+                );
+                desc_run += 1;
+                last_desc = h.text.clone();
+            }
             cr.restore().ok();
         }
     }
