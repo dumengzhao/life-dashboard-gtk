@@ -163,7 +163,14 @@ pub struct Month {
     pub zodiac_current: usize,
 }
 
-fn day_cell(solar: &SolarDay, now_y: i32, now_m: i32, now_d: i32) -> (Cell, Option<String>) {
+fn day_cell(
+    solar: &SolarDay,
+    view_y: i32,
+    view_m: i32,
+    today_y: i32,
+    today_m: i32,
+    today_d: i32,
+) -> Cell {
     let y = solar.get_year() as i32;
     let m = solar.get_month() as i32;
     let d = solar.get_day() as i32;
@@ -218,46 +225,72 @@ fn day_cell(solar: &SolarDay, now_y: i32, now_m: i32, now_d: i32) -> (Cell, Opti
         names.join("  ")
     };
 
-    let in_month = y == now_y && m == now_m;
-    let is_today = in_month && d == now_d;
-
-    let mut today_info = None;
-    if is_today {
-        let cyc = solar.get_sixty_cycle_day().get_year();
-        today_info = Some(format!(
-            "{}/{}/{} {}{}•{}({})年",
-            y,
-            m,
-            d,
-            lunar.get_lunar_month().get_name(),
-            lunar.get_name(),
-            cyc.get_name(),
-            cyc.get_earth_branch().get_zodiac().get_name()
-        ));
-    }
+    let in_month = y == view_y && m == view_m;
+    let is_today = y == today_y && m == today_m && d == today_d;
 
     let is_weekend = wd == 6 || wd == 7;
     let is_holiday = solar.get_legal_holiday().is_some();
 
-    (
-        Cell {
-            year: y,
-            month: m,
-            day: d,
-            in_month,
-            is_today,
-            accent: is_weekend || is_holiday,
-            lunar: lunar_text,
-            key: format!("{}-{}-{}", y, m, d),
-        },
-        today_info,
+    Cell {
+        year: y,
+        month: m,
+        day: d,
+        in_month,
+        is_today,
+        accent: is_weekend || is_holiday,
+        lunar: lunar_text,
+        key: format!("{}-{}-{}", y, m, d),
+    }
+}
+
+/// 「今日信息」文案：独立于正在浏览的月份计算，翻到其他月份时仍显示真实今天。
+fn today_info_for(y: i32, m: i32, d: i32) -> String {
+    let Some(solar) = SolarMonth::from_ym(y as isize, m as usize)
+        .get_days()
+        .into_iter()
+        .find(|s| s.get_day() as i32 == d)
+    else {
+        return String::new();
+    };
+    let lunar = solar.get_lunar_day();
+    let cyc = solar.get_sixty_cycle_day().get_year();
+    format!(
+        "{}/{}/{} {}{}•{}({})年",
+        y,
+        m,
+        d,
+        lunar.get_lunar_month().get_name(),
+        lunar.get_name(),
+        cyc.get_name(),
+        cyc.get_earth_branch().get_zodiac().get_name()
     )
 }
 
+/// 以「今天」当前月构建（旧调用方 / dump / 示例用）。
 pub fn build(year: i32, month: i32, day: i32) -> Month {
-    let cur = SolarMonth::from_ym(year as isize, month as usize);
-    let (py, pm) = if month == 1 { (year - 1, 12) } else { (year, month - 1) };
-    let (ny, nm) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+    build_view(year, month, year, month, day)
+}
+
+/// 按要显示的月份构建日历：`view_y/view_m` 是正在浏览的月（决定月网格与生肖），
+/// `today_*` 是真实今天（只用于今日标记与「今日信息」，翻月后保持不变）。
+pub fn build_view(
+    view_y: i32,
+    view_m: i32,
+    today_y: i32,
+    today_m: i32,
+    today_d: i32,
+) -> Month {
+    let cur = SolarMonth::from_ym(view_y as isize, view_m as usize);
+    let (py, pm) = if view_m == 1 {
+        (view_y - 1, 12)
+    } else {
+        (view_y, view_m - 1)
+    };
+    let (ny, nm) = if view_m == 12 {
+        (view_y + 1, 1)
+    } else {
+        (view_y, view_m + 1)
+    };
     let prev = SolarMonth::from_ym(py as isize, pm as usize);
     let next = SolarMonth::from_ym(ny as isize, nm as usize);
 
@@ -265,43 +298,72 @@ pub fn build(year: i32, month: i32, day: i32) -> Month {
     let cur_days = cur.get_days();
     let next_days = next.get_days();
 
-    let lead = (weekday_mon1(year, month, 1) - 1) as usize;
+    let lead = (weekday_mon1(view_y, view_m, 1) - 1) as usize;
 
     let mut cells: Vec<Cell> = Vec::with_capacity(42);
-    let mut today_info = String::new();
-
     if lead > 0 {
         let start = prev_days.len().saturating_sub(lead);
         for d in &prev_days[start..] {
-            let (c, info) = day_cell(d, year, month, day);
-            if let Some(i) = info {
-                today_info = i;
-            }
-            cells.push(c);
+            cells.push(day_cell(
+                d, view_y, view_m, today_y, today_m, today_d,
+            ));
         }
     }
     for d in &cur_days {
-        let (c, info) = day_cell(d, year, month, day);
-        if let Some(i) = info {
-            today_info = i;
-        }
-        cells.push(c);
+        cells.push(day_cell(
+            d, view_y, view_m, today_y, today_m, today_d,
+        ));
     }
     let rest = 42usize.saturating_sub(cells.len());
     for d in next_days.iter().take(rest) {
-        let (c, info) = day_cell(d, year, month, day);
-        if let Some(i) = info {
-            today_info = i;
-        }
-        cells.push(c);
+        cells.push(day_cell(
+            d, view_y, view_m, today_y, today_m, today_d,
+        ));
     }
 
-    let zodiac_current = (((year - 4) % 12 + 12) % 12) as usize;
+    let zodiac_current = (((today_y - 4) % 12 + 12) % 12) as usize;
 
     Month {
         cells,
-        month,
-        today_info,
+        month: view_m,
+        today_info: today_info_for(today_y, today_m, today_d),
         zodiac_current,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_view_keeps_real_today_info_when_browsing_other_month() {
+        let m = build_view(2026, 11, 2026, 12, 17);
+        assert_eq!(m.month, 11);
+        assert!(m.today_info.starts_with("2026/12/17"), "{}", m.today_info);
+        assert!(m.cells.iter().all(|c| !c.is_today));
+        assert_eq!(m.zodiac_current, 6, "2026 丙午马年");
+    }
+
+    #[test]
+    fn build_view_marks_today_only_in_real_today() {
+        let m = build_view(2026, 12, 2026, 12, 17);
+        let today: Vec<_> = m.cells.iter().filter(|c| c.is_today).collect();
+        assert_eq!(today.len(), 1);
+        assert_eq!(today[0].key, "2026-12-17");
+        assert!(m.today_info.starts_with("2026/12/17"));
+    }
+
+    #[test]
+    fn build_view_marks_today_in_adjacent_grid_days_and_keeps_zodiac() {
+        // 2026-12-01 落在 2026 年 11 月月历的尾随格里：仍应标记今日，但 in_month 为 false
+        let m = build_view(2026, 11, 2026, 12, 1);
+        let today: Vec<_> = m.cells.iter().filter(|c| c.is_today).collect();
+        assert_eq!(today.len(), 1);
+        assert_eq!(today[0].key, "2026-12-1");
+        assert!(!today[0].in_month);
+        assert!(m.today_info.starts_with("2026/12/1"));
+        // 翻到其他年份浏览时，右侧生肖仍按真实今天年份高亮
+        let other = build_view(2025, 6, 2026, 12, 1);
+        assert_eq!(other.zodiac_current, m.zodiac_current);
     }
 }

@@ -292,14 +292,21 @@ pub fn download_and_apply(rel: &Release) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-/// 更新完成后重启：systemd 托管时交给 systemd；否则重新拉起自身并退出
+/// 更新完成后重启：systemd 托管时交给 systemd；否则重新拉起自身并退出。
+/// 拉起失败时保留当前进程，避免面板直接消失。
 pub fn restart(target: &std::path::Path) {
     if std::env::var_os("INVOCATION_ID").is_some() {
-        let _ = std::process::Command::new("systemctl")
+        match std::process::Command::new("systemctl")
             .args(["--user", "restart", "life-panel"])
-            .spawn();
+            .spawn()
+        {
+            Ok(_) => {}
+            Err(e) => eprintln!("[update] 无法调用 systemctl 重启：{e}（下次启动生效）"),
+        }
     } else {
-        let _ = std::process::Command::new(target).spawn();
-        gtk::main_quit();
+        match std::process::Command::new(target).spawn() {
+            Ok(_) => gtk::main_quit(),
+            Err(e) => eprintln!("[update] 无法启动新版本 {e}，保留当前进程继续运行"),
+        }
     }
 }

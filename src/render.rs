@@ -1,4 +1,5 @@
 //! Cairo 绘制：按「1% 内容宽 / 1% 内容高」的比例坐标换算
+use crate::calendar;
 use crate::State;
 use gtk::cairo;
 use gtk::gdk::prelude::GdkContextExt;
@@ -446,10 +447,9 @@ pub struct CalGeom {
     pub grid_y: f64,
     pub grid_h: f64,
     pub total_h: f64,
-    pub month: i32,
 }
 
-pub fn cal_geom(g: &Geometry, st: &State) -> CalGeom {
+pub fn cal_geom(g: &Geometry, _st: &State) -> CalGeom {
     let u = g.u;
     let v = g.v;
     let cal_y = g.ry + 31.4 * v; // 时钟 23 + 今日信息 8 + 间距 0.4
@@ -473,7 +473,6 @@ pub fn cal_geom(g: &Geometry, st: &State) -> CalGeom {
         grid_y,
         grid_h,
         total_h: pad + wd_h + grid_h + pad,
-        month: st.month.month,
     }
 }
 
@@ -649,10 +648,17 @@ fn scene_key(w: i32, h: i32, st: &State) -> u64 {
     hash_i32(&mut k, st.date.0);
     hash_i32(&mut k, st.date.1);
     hash_i32(&mut k, st.date.2);
+    hash_i32(&mut k, st.view.0);
+    hash_i32(&mut k, st.view.1);
     hash_str(&mut k, &st.month.today_info);
     hash_i32(&mut k, st.month.month);
     hash_i32(&mut k, st.month.zodiac_current as i32);
     hash_opt_str(&mut k, &st.selected);
+    // 拖动中静态场景不含日历；只切换一次，偏移量 dx 不进 key（避免每帧重建）
+    hash_bytes(
+        &mut k,
+        &[st.cal_drag.as_ref().is_some_and(|d| d.active) as u8],
+    );
     hash_bytes(&mut k, &[st.weather_err as u8]);
     match &st.weather {
         Some(wx) => {
@@ -777,6 +783,8 @@ pub fn draw(cr: &cairo::Context, w: i32, h: i32, st: &State, bd: &mut Backdrop) 
     round_rect(cr, g.rx, g.ry, g.rw, g.rh, 1.2 * g.u);
     cr.clip();
     if clip.2 > g.rx && clip.0 < split && clip.3 > g.ry && clip.1 < g.ry + g.rh {
+        // 拖动翻月时，日历单独叠加在静态场景之上（静态场景未含日历）
+        draw_drag_calendar(cr, &g, st, &mut bd.cal);
         draw_left_dynamic(cr, &g, st, &bd.cal, &mut bd.clock);
     }
     if clip.2 > split && clip.0 < g.rx + g.rw && clip.3 > g.ry && clip.1 < g.ry + g.rh {
@@ -937,31 +945,25 @@ fn draw_left_static(cr: &cairo::Context, g: &Geometry, st: &State, cache: &mut C
         );
     }
 
+    // 拖动翻月：静态场景里不画日历，由 draw_drag_calendar 在动态层按偏移
+    // 叠加当前月与相邻月（避免残留旧月内容，也避免每帧重建整幅静态场景）
+    if st.cal_drag.as_ref().is_some_and(|d| d.active) {
+        return;
+    }
+
     // ---- 日历：静态层缓存 ----
     let cg = cal_geom(g, st);
-    let key = CalKey {
-        w: g.rw.round() as i32,
-        h: g.rh.round() as i32,
-        date: st.date,
-        first: st.month.cells.first().map(|c| c.key.clone()).unwrap_or_default(),
-        sel: st.selected.clone(),
-    };
+    let key = cal_key(g, st, st.view, st.selected.as_deref());
     // HiDPI（cairo 带缩放）时不缓存，保证清晰度
     let cacheable = (cr.matrix().xx() - 1.0).abs() < 0.01;
 
     if cacheable && (cache.surf.is_none() || cache.key.as_ref() != Some(&key)) {
-        if let Ok(surf) = cairo::ImageSurface::create(
-            cairo::Format::ARgb32,
-            (cg.cal_w.ceil() as i32).max(1),
-            (cg.total_h.ceil() as i32).max(1),
-        ) {
-            if let Ok(cc) = cairo::Context::new(&surf) {
-                cc.translate(-cg.x0, -cg.cal_y);
-                draw_calendar(&cc, g, st, &cg);
-            }
+        if let Some((surf, scroll)) =
+            build_cal_surface(g, st, &st.month, st.selected.as_deref(), true)
+        {
             cache.surf = Some(surf);
             cache.key = Some(key);
-            cache.scroll = calendar_scroll(cr, g, st, &cg);
+            cache.scroll = scroll;
         }
     }
 
@@ -971,7 +973,15 @@ fn draw_left_static(cr: &cairo::Context, g: &Geometry, st: &State, cache: &mut C
             cr.paint().ok();
         }
     } else {
-        draw_calendar(cr, g, st, &cg);
+        draw_calendar(
+            cr,
+            g,
+            st,
+            &cg,
+            &st.month,
+            st.selected.as_deref(),
+            true,
+        );
     }
 }
 
@@ -1152,9 +1162,11 @@ fn draw_left_dynamic(
         );
     }
 
-    if !cache.scroll.is_empty() {
+    // 拖动时跑马灯由 draw_drag_calendar 按拖动偏移重画，这里不重复画在原点
+    let dragging = st.cal_drag.as_ref().is_some_and(|d| d.active);
+    if !dragging && !cache.scroll.is_empty() {
         let cg = cal_geom(g, st);
-        draw_calendar_marquee(cr, g, st, &cg, &cache.scroll);
+        draw_calendar_marquee(cr, g, st, &st.month, &cg, &cache.scroll);
     }
 }
 
@@ -1162,32 +1174,93 @@ fn draw_left_dynamic(
 pub struct CalKey {
     w: i32,
     h: i32,
-    /// 跨天后「今天」高亮与农历信息会变，必须参与缓存键（同月首格不变）
+    theme_dark: bool,
+    cyber: bool,
+    /// 正在浏览的月份（翻月后内容不同；同月号跨年也要区分）
+    view: (i32, i32),
+    /// 真实今天：跨天后今日高亮/今日信息会变
     date: (i32, i32, i32),
-    first: String,
     sel: Option<String>,
 }
 
-/// 日历静态层缓存（月份/选中状态/尺寸变化时重建）
+/// 日历静态层缓存（浏览月/选中状态/尺寸/主题变化时重建）。
+/// 另存左右相邻月各一张，拖动翻月时直接平移复用，不逐帧重画。
 pub struct CalCache {
     surf: Option<cairo::ImageSurface>,
     key: Option<CalKey>,
+    prev_surf: Option<(CalKey, cairo::ImageSurface)>,
+    next_surf: Option<(CalKey, cairo::ImageSurface)>,
     /// 超出格子、需要跑马灯的农历文字 (格子下标, 文字宽度)
     scroll: Vec<(usize, f64)>,
 }
 
 impl CalCache {
     pub fn new() -> Self {
-        Self { surf: None, key: None, scroll: Vec::new() }
+        Self {
+            surf: None,
+            key: None,
+            prev_surf: None,
+            next_surf: None,
+            scroll: Vec::new(),
+        }
     }
 }
 
+fn cal_key(
+    g: &Geometry,
+    st: &State,
+    view: (i32, i32),
+    selected: Option<&str>,
+) -> CalKey {
+    CalKey {
+        w: g.rw.round() as i32,
+        h: g.rh.round() as i32,
+        theme_dark: st.theme_dark,
+        cyber: st.cyber,
+        view,
+        date: st.date,
+        sel: selected.map(str::to_string),
+    }
+}
+
+/// 把某一月的静态日历画到离屏 ARgb32 surface（画布大小与日历区一致，
+/// 坐标平移到原点），返回 surface 与需要跑马灯的农历格列表。
+fn build_cal_surface(
+    g: &Geometry,
+    st: &State,
+    month: &calendar::Month,
+    selected: Option<&str>,
+    skip_scrolling: bool,
+) -> Option<(cairo::ImageSurface, Vec<(usize, f64)>)> {
+    let cg = cal_geom(g, st);
+    let surf = cairo::ImageSurface::create(
+        cairo::Format::ARgb32,
+        (cg.cal_w.ceil() as i32).max(1),
+        (cg.total_h.ceil() as i32).max(1),
+    )
+    .ok()?;
+    let cc = cairo::Context::new(&surf).ok()?;
+    cc.translate(-cg.x0, -cg.cal_y);
+    draw_calendar(&cc, g, st, &cg, month, selected, skip_scrolling);
+    let scroll = if skip_scrolling {
+        calendar_scroll(&cc, g, month, &cg)
+    } else {
+        Vec::new()
+    };
+    Some((surf, scroll))
+}
+
 /// 找出需要滚动的农历格；只在日历缓存重建时算一次，动画帧不再重排全部格子
-fn calendar_scroll(cr: &cairo::Context, g: &Geometry, st: &State, cg: &CalGeom) -> Vec<(usize, f64)> {
+fn calendar_scroll(
+    cr: &cairo::Context,
+    g: &Geometry,
+    month: &calendar::Month,
+    cg: &CalGeom,
+) -> Vec<(usize, f64)> {
     let inner_w = cg.cell_w - 2.0 * 0.3 * g.u;
     let lunar_size = 1.5 * g.u * 0.9;
     let mut out = Vec::new();
-    for (idx, cell) in st.month.cells.iter().enumerate() {
+    for (idx, cell) in month.cells.iter().enumerate() {
         let (tw, _) = text_size(cr, &cell.lunar, lunar_size, pango::Weight::Normal, UI_FONT);
         if tw > inner_w {
             out.push((idx, tw));
@@ -1197,7 +1270,17 @@ fn calendar_scroll(cr: &cairo::Context, g: &Geometry, st: &State, cg: &CalGeom) 
 }
 
 /// 月历静态内容：月份大数字、表头、日期/选中/今日框、不滚动的农历
-fn draw_calendar(cr: &cairo::Context, g: &Geometry, st: &State, cg: &CalGeom) {
+/// `skip_scrolling = true` 时超长农历跳过（留给动态跑马灯）；拖动预览页用 false，
+/// 直接把被裁切的农历画进缓存图，避免预览时出现空白格。
+fn draw_calendar(
+    cr: &cairo::Context,
+    g: &Geometry,
+    st: &State,
+    cg: &CalGeom,
+    month: &calendar::Month,
+    selected: Option<&str>,
+    skip_scrolling: bool,
+) {
     let pal = palette(st);
     let u = g.u;
     let x0 = cg.x0;
@@ -1206,7 +1289,7 @@ fn draw_calendar(cr: &cairo::Context, g: &Geometry, st: &State, cg: &CalGeom) {
     let grid_y = cg.grid_y;
 
     // 月份大数字：最先绘制，位于最底层
-        let bg_text = cg.month.to_string();
+        let bg_text = month.month.to_string();
         let bg_size = 30.0 * u;
         let (_, bgh) = text_size(cr, &bg_text, bg_size, pango::Weight::Bold, UI_FONT);
         draw_text(
@@ -1241,7 +1324,7 @@ fn draw_calendar(cr: &cairo::Context, g: &Geometry, st: &State, cg: &CalGeom) {
         }
 
     let clip = cr.clip_extents().unwrap_or((0.0, 0.0, 9999.0, 9999.0));
-    for (idx, cell) in st.month.cells.iter().enumerate() {
+    for (idx, cell) in month.cells.iter().enumerate() {
         let r = idx / 7;
         let c = idx % 7;
         let cx = x0 + pad + c as f64 * cell_w;
@@ -1250,7 +1333,7 @@ fn draw_calendar(cr: &cairo::Context, g: &Geometry, st: &State, cg: &CalGeom) {
             continue;
         }
 
-        let selected = st.selected.as_deref() == Some(cell.key.as_str());
+        let selected = selected == Some(cell.key.as_str());
         let border = 0.3 * u;
         let inner_w = cell_w - 2.0 * border;
         let inner_h = cell_w - 2.0 * border;
@@ -1300,8 +1383,8 @@ fn draw_calendar(cr: &cairo::Context, g: &Geometry, st: &State, cg: &CalGeom) {
             0.5,
         );
 
-        // 不滚动的农历文字（滚动的那部分交给动画帧）
-        if !scrolling {
+        // 不滚动的农历文字（滚动的那部分交给动画帧；预览页则直接裁切绘制）
+        if !scrolling || !skip_scrolling {
             cr.save().ok();
             cr.rectangle(cx + border, cy + border + inner_h * 0.5, inner_w, inner_h * 0.5);
             cr.clip();
@@ -1327,6 +1410,7 @@ fn draw_calendar_marquee(
     cr: &cairo::Context,
     g: &Geometry,
     st: &State,
+    month: &calendar::Month,
     cg: &CalGeom,
     scroll: &[(usize, f64)],
 ) {
@@ -1336,7 +1420,7 @@ fn draw_calendar_marquee(
     let lunar_size = 1.5 * u * 0.9;
     let clip = cr.clip_extents().unwrap_or((0.0, 0.0, 9999.0, 9999.0));
     for &(idx, tw) in scroll {
-        let cell = match st.month.cells.get(idx) {
+        let cell = match month.cells.get(idx) {
             Some(c) => c,
             None => continue,
         };
@@ -1374,6 +1458,126 @@ fn draw_calendar_marquee(
     }
 }
 
+
+
+/// 拖动翻月时的日历层：当前月随拖动偏移，另一侧露出相邻月（预览页）。
+/// 调用方已套好面板圆角裁剪；这里再裁到日历区，横向平移只在日历区内生效。
+pub fn draw_drag_calendar(
+    cr: &cairo::Context,
+    g: &Geometry,
+    st: &State,
+    cache: &mut CalCache,
+) {
+    let Some(d) = st.cal_drag.as_ref().filter(|d| d.active) else {
+        return;
+    };
+    let cg = cal_geom(g, st);
+    let scale1 = (cr.matrix().xx() - 1.0).abs() < 0.01;
+
+    cr.save().ok();
+    cr.rectangle(cg.x0, cg.cal_y, cg.cal_w, cg.total_h);
+    cr.clip();
+
+    if !scale1 {
+        // HiDPI：直接按平移重绘两页，不走 1x 缓存
+        if d.dx > 0.0 {
+            if let Some(month) = &d.prev {
+                cr.save().ok();
+                cr.translate(d.dx - cg.cal_w, 0.0);
+                draw_calendar(cr, g, st, &cg, month, None, false);
+                cr.restore().ok();
+            }
+        } else if d.dx < 0.0 {
+            if let Some(month) = &d.next {
+                cr.save().ok();
+                cr.translate(d.dx + cg.cal_w, 0.0);
+                draw_calendar(cr, g, st, &cg, month, None, false);
+                cr.restore().ok();
+            }
+        }
+        cr.save().ok();
+        cr.translate(d.dx, 0.0);
+        draw_calendar(
+            cr,
+            g,
+            st,
+            &cg,
+            &st.month,
+            st.selected.as_deref(),
+            true,
+        );
+        let scroll = calendar_scroll(cr, g, &st.month, &cg);
+        if !scroll.is_empty() {
+            draw_calendar_marquee(cr, g, st, &st.month, &cg, &scroll);
+        }
+        cr.restore().ok();
+        cr.restore().ok();
+        return;
+    }
+
+    // 当前月缓存（与静态层共用 cache.surf；选中状态在开始拖动时已清空）
+    let cur_key = cal_key(g, st, st.view, st.selected.as_deref());
+    if cache.surf.is_none() || cache.key.as_ref() != Some(&cur_key) {
+        if let Some((surf, scroll)) =
+            build_cal_surface(g, st, &st.month, st.selected.as_deref(), true)
+        {
+            cache.surf = Some(surf);
+            cache.key = Some(cur_key);
+            cache.scroll = scroll;
+        }
+    }
+    if d.dx > 0.0 {
+        if let Some(month) = &d.prev {
+            let key = cal_key(g, st, d.prev_ym, None);
+            if cache
+                .prev_surf
+                .as_ref()
+                .is_none_or(|(k, _)| k != &key)
+            {
+                if let Some((surf, _)) = build_cal_surface(g, st, month, None, false) {
+                    cache.prev_surf = Some((key, surf));
+                }
+            }
+        }
+    } else if d.dx < 0.0 {
+        if let Some(month) = &d.next {
+            let key = cal_key(g, st, d.next_ym, None);
+            if cache
+                .next_surf
+                .as_ref()
+                .is_none_or(|(k, _)| k != &key)
+            {
+                if let Some((surf, _)) = build_cal_surface(g, st, month, None, false) {
+                    cache.next_surf = Some((key, surf));
+                }
+            }
+        }
+    }
+
+    let paint_at = |surf: &cairo::ImageSurface, x: f64| {
+        cr.set_source_surface(surf, x, cg.cal_y).ok();
+        cr.paint().ok();
+    };
+    if d.dx > 0.0 {
+        if let Some((_, surf)) = &cache.prev_surf {
+            paint_at(surf, cg.x0 + d.dx - cg.cal_w);
+        }
+    } else if d.dx < 0.0 {
+        if let Some((_, surf)) = &cache.next_surf {
+            paint_at(surf, cg.x0 + d.dx + cg.cal_w);
+        }
+    }
+    if let Some(surf) = &cache.surf {
+        paint_at(surf, cg.x0 + d.dx);
+    }
+    if !cache.scroll.is_empty() {
+        cr.save().ok();
+        cr.translate(d.dx, 0.0);
+        draw_calendar_marquee(cr, g, st, &st.month, &cg, &cache.scroll);
+        cr.restore().ok();
+    }
+    cr.restore().ok();
+}
 
 fn icon_char(map: &HashMap<String, u32>, code: &str) -> Option<char> {
     map.get(code).and_then(|c| char::from_u32(*c))

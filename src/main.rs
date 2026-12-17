@@ -39,6 +39,35 @@ fn load_bg() -> Option<gdk_pixbuf::Pixbuf> {
     gdk_pixbuf::Pixbuf::from_stream(&stream, gio::Cancellable::NONE).ok()
 }
 
+/// 松手后的缓动归位/翻页动画参数（Copy，供定时器与释放事件共享）
+#[derive(Clone, Copy)]
+pub struct CalSettle {
+    pub from: f64,
+    pub target: f64,
+    /// 动画结束后要切换到的月份；None 表示弹回原月
+    pub commit: Option<(i32, i32)>,
+    pub start: Instant,
+    pub duration_ms: f64,
+}
+
+/// 鼠标拖动翻月状态：按下日历区即记录起点，横向拖动超过阈值后才激活；
+/// 激活后日历跟随鼠标偏移，松手时超过阈值才切换月份，拖回原点松手不切换。
+pub struct CalDrag {
+    pub start_x: f64,
+    pub start_y: f64,
+    pub dx: f64,
+    pub dy: f64,
+    pub active: bool,
+    /// 未激活时位移超出点按容差 → 不再当作点击选中格子
+    pub cancelled: bool,
+    pub prev_ym: (i32, i32),
+    pub next_ym: (i32, i32),
+    pub prev: Option<calendar::Month>,
+    pub next: Option<calendar::Month>,
+    /// 松手后的缓动归位动画；Some 表示正在动画中，期间忽略新的鼠标事件
+    pub settle: Option<CalSettle>,
+}
+
 pub struct State {
     pub theme_dark: bool,
     pub startup_full: bool,
@@ -48,7 +77,11 @@ pub struct State {
     pub clock: String,
     /// 当前公历日期 (年, 月, 日)，用于跨天（含休眠/校时跳秒）重建日历
     pub date: (i32, i32, i32),
+    /// 正在浏览的月份 (年, 月)：默认当前月，拖动翻月后变化
+    pub view: (i32, i32),
     pub month: calendar::Month,
+    /// 日历拖动状态（鼠标/触摸通用）
+    pub cal_drag: Option<CalDrag>,
     pub weather: Option<weather::Weather>,
     pub icons: HashMap<String, u32>,
     pub indoor_temp: Option<String>,
@@ -88,6 +121,8 @@ pub enum TrayCmd {
     Settings,
     CheckUpdate,
     InstallUpdate,
+    /// 定时自动更新：检查 → 下载 → 自检替换 → 重启，无需用户点击
+    AutoUpdate,
 }
 
 pub enum Msg {
@@ -102,8 +137,10 @@ pub enum Msg {
 }
 
 pub enum UptEvent {
-    /// Some = 有新版本；None = 已是最新
+    /// 手动检查结果：Some = 有新版本（等点击安装）；None = 已是最新
     Found(Option<update::Release>),
+    /// 自动更新发现新版本：直接进入下载安装
+    AutoFound(update::Release),
     Downloading,
     Installed(std::path::PathBuf),
     Failed(String),
@@ -171,6 +208,33 @@ fn install_icons_font() {
     }
 }
 
+
+/// 后台下载更新、自检并替换当前文件（手动点击与自动更新共用）
+fn spawn_update_download(tx: glib::Sender<Msg>, rel: update::Release) {
+    std::thread::spawn(move || {
+        let ev = match update::download_and_apply(&rel) {
+            Ok(p) => UptEvent::Installed(p),
+            Err(e) => UptEvent::Failed(e),
+        };
+        let _ = tx.send(Msg::Update(ev));
+    });
+}
+
+/// 月份加减（处理跨年）：delta = ±1 为相邻月
+fn shift_month((y, m): (i32, i32), delta: i32) -> (i32, i32) {
+    let total = y * 12 + (m - 1) + delta;
+    (total.div_euclid(12), total.rem_euclid(12) + 1)
+}
+
+/// 日历拖动：超过这个位移（u 为单位，约 10px@1600）才开始跟手翻月
+const CAL_DRAG_SLOP_U: f64 = 0.7;
+/// 松手时偏移超过日历宽度的这个比例才真正切换月份
+const CAL_DRAG_COMMIT_FRAC: f64 = 0.25;
+/// 松手后跟随缓动回弹 / 滑到下一页的时长（毫秒）
+const CAL_DRAG_SETTLE_MS: f64 = 260.0;
+/// 翻到其他月份后无操作自动回到当前月的秒数
+const CAL_AUTO_RETURN_SECS: u32 = 60;
+
 fn now_local(offset_ms: i64) -> glib::DateTime {
     let secs = (weather::now_ms() + offset_ms) / 1000;
     glib::DateTime::from_unix_local(secs).unwrap_or_else(|_| glib::DateTime::now_local().unwrap())
@@ -196,7 +260,9 @@ fn make_state() -> State {
         offset_ms: 0,
         clock: format!("{:02}:{:02}:{:02}", hh, now.minute(), now.second()),
         date: (y, m, d),
+        view: (y, m),
         month: calendar::build(y, m, d),
+        cal_drag: None,
         weather: None,
         icons,
         indoor_temp: None,
@@ -643,6 +709,350 @@ fn sync_tray_update(
     }
 }
 
+
+/// 日历区按下（鼠标左键 / 触摸按下共用）：命中日历区返回 true。
+fn calendar_press(
+    st: &Rc<RefCell<State>>,
+    auto_ret: &Rc<RefCell<Option<glib::SourceId>>>,
+    g: &render::Geometry,
+    x: f64,
+    y: f64,
+) -> bool {
+    let (in_cal, view) = {
+        let s = st.borrow();
+        let cg = render::cal_geom(g, &s);
+        (
+            x >= cg.x0
+                && x <= cg.x0 + cg.cal_w
+                && y >= cg.cal_y
+                && y <= cg.cal_y + cg.total_h,
+            s.view,
+        )
+    };
+    if !in_cal {
+        return false;
+    }
+    let mut s = st.borrow_mut();
+    // 松手后的缓动动画还没结束：忽略这次按下，不抢动画
+    if s.cal_drag.as_ref().is_some_and(|d| d.settle.is_some()) {
+        return true;
+    }
+    // 开始新的日历交互：先拆掉旧的自动回归定时器，结束后再按新状态重排
+    cancel_auto_return(auto_ret);
+    s.cal_drag = Some(CalDrag {
+        start_x: x,
+        start_y: y,
+        dx: 0.0,
+        dy: 0.0,
+        active: false,
+        cancelled: false,
+        prev_ym: shift_month(view, -1),
+        next_ym: shift_month(view, 1),
+        prev: None,
+        next: None,
+        settle: None,
+    });
+    true
+}
+
+/// 指针/触摸移动（拖动跟随）：有按下中的日历交互返回 true。
+fn calendar_motion(
+    st: &Rc<RefCell<State>>,
+    area: &gtk::DrawingArea,
+    g: &render::Geometry,
+    x: f64,
+    y: f64,
+) -> bool {
+    let (slop, cal_rect) = {
+        let s = st.borrow();
+        let cg = render::cal_geom(g, &s);
+        (
+            (CAL_DRAG_SLOP_U * g.u).max(6.0),
+            (cg.x0, cg.cal_y, cg.cal_w, cg.total_h),
+        )
+    };
+    let mut s = st.borrow_mut();
+    if s.cal_drag.as_ref().is_some_and(|d| d.settle.is_some()) {
+        return true;
+    }
+    let Some(mut d) = s.cal_drag.take() else {
+        return false;
+    };
+    let dx = x - d.start_x;
+    let dy = y - d.start_y;
+    let old_active = d.active;
+    let old_dx = d.dx;
+    let old_cancelled = d.cancelled;
+    let mut activated = false;
+    if !d.active {
+        if dx.abs() >= slop && dx.abs() > dy.abs() * 1.2 {
+            // 横向意图明确：进入拖动状态
+            d.active = true;
+            activated = true;
+            d.dx = dx.clamp(-cal_rect.2, cal_rect.2);
+            d.dy = dy;
+        } else if dx.abs() >= slop || dy.abs() >= slop {
+            // 竖向或其他方向移动过多：取消点按选中
+            d.cancelled = true;
+        }
+    } else {
+        // 跟手：偏移限制在一页内；拖回原点则 dx = 0，松手不切月
+        d.dx = dx.clamp(-cal_rect.2, cal_rect.2);
+        d.dy = dy;
+    }
+    if activated {
+        s.selected = None;
+        let (ty, tm, td) = s.date;
+        d.prev = Some(calendar::build_view(
+            d.prev_ym.0,
+            d.prev_ym.1,
+            ty,
+            tm,
+            td,
+        ));
+        d.next = Some(calendar::build_view(
+            d.next_ym.0,
+            d.next_ym.1,
+            ty,
+            tm,
+            td,
+        ));
+    }
+    let moved = d.active != old_active || d.dx != old_dx || d.cancelled != old_cancelled;
+    let dragging = d.active;
+    s.cal_drag = Some(d);
+    drop(s);
+    if moved && (dragging || activated) {
+        area.queue_draw_area(
+            (cal_rect.0 - 1.0) as i32,
+            (cal_rect.1 - 1.0) as i32,
+            (cal_rect.2 + 2.0).ceil() as i32,
+            (cal_rect.3 + 2.0).ceil() as i32,
+        );
+    }
+    true
+}
+
+/// 缓动结束后的统一结算：清拖动、按需切月、重算动画并重绘整幅、重排回归定时器。
+fn finish_cal_settle(
+    st: &Rc<RefCell<State>>,
+    area: &gtk::DrawingArea,
+    auto_ret: &Rc<RefCell<Option<glib::SourceId>>>,
+    g: &render::Geometry,
+    se: CalSettle,
+) {
+    let mut s = st.borrow_mut();
+    s.cal_drag = None;
+    if let Some(ym) = se.commit {
+        switch_view_month(&mut s, ym);
+    }
+    s.selected = None;
+    s.needs_anim = render::needs_anim(g, &s);
+    drop(s);
+    area.queue_draw();
+    schedule_auto_return(auto_ret, st.clone(), area.clone());
+}
+
+/// 启动缓动归位/滑页动画（松手与触摸取消共用）。
+fn begin_cal_settle(
+    st: &Rc<RefCell<State>>,
+    area: &gtk::DrawingArea,
+    auto_ret: &Rc<RefCell<Option<glib::SourceId>>>,
+    mut d: CalDrag,
+    se: CalSettle,
+    g: &render::Geometry,
+) {
+    if (se.target - se.from).abs() < 0.5 {
+        // 已经贴在目标位置：无需动画，直接结算
+        finish_cal_settle(st, area, auto_ret, g, se);
+        return;
+    }
+    d.settle = Some(se);
+    st.borrow_mut().cal_drag = Some(d);
+    // 16ms 逐帧推进 ease-out 缓动；结束后再真正切月/清状态并重绘整幅
+    let st_t = st.clone();
+    let area_t = area.clone();
+    let auto_ret_t = auto_ret.clone();
+    glib::timeout_add_local(Duration::from_millis(16), move || {
+        let alloc = area_t.allocation();
+        let g = render::geometry(alloc.width(), alloc.height());
+        let mut s = st_t.borrow_mut();
+        let Some(se) = s.cal_drag.as_ref().and_then(|d| d.settle) else {
+            // 缓动被跨天等清理掉：仍按当前浏览月重排回归定时器
+            drop(s);
+            schedule_auto_return(&auto_ret_t, st_t.clone(), area_t.clone());
+            return glib::ControlFlow::Break;
+        };
+        let t = (se.start.elapsed().as_secs_f64() * 1000.0 / se.duration_ms).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        let dx = se.from + (se.target - se.from) * eased;
+        if t >= 1.0 {
+            s.cal_drag = None;
+            if let Some(ym) = se.commit {
+                switch_view_month(&mut s, ym);
+            }
+            s.selected = None;
+            s.needs_anim = render::needs_anim(&g, &s);
+            drop(s);
+            area_t.queue_draw();
+            schedule_auto_return(&auto_ret_t, st_t.clone(), area_t.clone());
+            return glib::ControlFlow::Break;
+        }
+        if let Some(d) = s.cal_drag.as_mut() {
+            d.dx = dx;
+        }
+        let cg = render::cal_geom(&g, &s);
+        drop(s);
+        area_t.queue_draw_area(
+            (cg.x0 - 1.0) as i32,
+            (cg.cal_y - 1.0) as i32,
+            (cg.cal_w + 2.0).ceil() as i32,
+            (cg.total_h + 2.0).ceil() as i32,
+        );
+        glib::ControlFlow::Continue
+    });
+}
+
+/// 指针/触摸抬起：拖过阈值才切月；未激活视为点击选中。
+fn calendar_release(
+    st: &Rc<RefCell<State>>,
+    area: &gtk::DrawingArea,
+    auto_ret: &Rc<RefCell<Option<glib::SourceId>>>,
+    g: &render::Geometry,
+) -> bool {
+    let mut s = st.borrow_mut();
+    if s.cal_drag.is_none() {
+        return false;
+    }
+    // 缓动动画进行中，忽略多余的 release
+    if s.cal_drag.as_ref().is_some_and(|d| d.settle.is_some()) {
+        return true;
+    }
+    let Some(d) = s.cal_drag.take() else {
+        return false;
+    };
+    if d.active {
+        let cg = render::cal_geom(g, &s);
+        let threshold = cg.cal_w * CAL_DRAG_COMMIT_FRAC;
+        let (target_dx, commit) = if d.dx >= threshold {
+            (cg.cal_w, Some(d.prev_ym))
+        } else if d.dx <= -threshold {
+            (-cg.cal_w, Some(d.next_ym))
+        } else {
+            (0.0, None)
+        };
+        let se = CalSettle {
+            from: d.dx,
+            target: target_dx,
+            commit,
+            start: Instant::now(),
+            duration_ms: CAL_DRAG_SETTLE_MS,
+        };
+        drop(s);
+        begin_cal_settle(st, area, auto_ret, d, se, g);
+        return true;
+    }
+    if !d.cancelled {
+        // 点按：在按下位置选格子高亮 30s
+        let hit = render::cell_at(g, d.start_x, d.start_y, &s);
+        if let Some(key) = hit {
+            s.selected = Some(key);
+            s.selected_until = Instant::now() + Duration::from_secs(30);
+            drop(s);
+            area.queue_draw();
+        } else {
+            drop(s);
+        }
+    } else {
+        drop(s);
+    }
+    schedule_auto_return(auto_ret, st.clone(), area.clone());
+    true
+}
+
+/// 触摸被系统取消：不当作点击、不提交切月；拖动的偏移缓动回原月。
+fn calendar_cancel(
+    st: &Rc<RefCell<State>>,
+    area: &gtk::DrawingArea,
+    auto_ret: &Rc<RefCell<Option<glib::SourceId>>>,
+    g: &render::Geometry,
+) {
+    let mut s = st.borrow_mut();
+    if s.cal_drag.is_none() || s.cal_drag.as_ref().is_some_and(|d| d.settle.is_some()) {
+        return;
+    }
+    let Some(d) = s.cal_drag.take() else {
+        return;
+    };
+    if d.active {
+        let se = CalSettle {
+            from: d.dx,
+            target: 0.0,
+            commit: None,
+            start: Instant::now(),
+            duration_ms: CAL_DRAG_SETTLE_MS,
+        };
+        drop(s);
+        begin_cal_settle(st, area, auto_ret, d, se, g);
+    } else {
+        drop(s);
+        schedule_auto_return(auto_ret, st.clone(), area.clone());
+    }
+}
+
+/// 切换正在浏览的月份并重建月历（保留真实今天信息）
+fn switch_view_month(s: &mut State, ym: (i32, i32)) {
+    let (ty, tm, td) = s.date;
+    s.view = ym;
+    s.month = calendar::build_view(ym.0, ym.1, ty, tm, td);
+    s.selected = None;
+}
+
+/// 取消未触发的自动回归当前月定时器（先 remove 掉旧 source，频繁拖动不堆积）
+fn cancel_auto_return(slot: &Rc<RefCell<Option<glib::SourceId>>>) {
+    if let Some(id) = slot.borrow_mut().take() {
+        id.remove();
+    }
+}
+
+/// （重新）排程自动回归当前月：若已经浏览当前月则不排程并取消旧定时器。
+/// 每次拖动/点按日历结束时调用，旧的 GLib Source 会先被销毁再建新的。
+fn schedule_auto_return(
+    slot: &Rc<RefCell<Option<glib::SourceId>>>,
+    st: Rc<RefCell<State>>,
+    area: gtk::DrawingArea,
+) {
+    cancel_auto_return(slot);
+    {
+        let s = st.borrow();
+        let (ty, tm, _) = s.date;
+        if s.view == (ty, tm) || s.cal_drag.is_some() {
+            return;
+        }
+    }
+    let slot2 = slot.clone();
+    let id = glib::timeout_add_seconds_local(CAL_AUTO_RETURN_SECS, move || {
+        // 先清槽：本 source 自动销毁后不应留着旧 id 让下次误 remove
+        slot2.borrow_mut().take();
+        let alloc = area.allocation();
+        let g = render::geometry(alloc.width(), alloc.height());
+        let mut s = st.borrow_mut();
+        // 定时器到点时若正好又在拖动/缓动，不打断，由那次交互结束重新排程
+        if s.cal_drag.is_some() {
+            return glib::ControlFlow::Break;
+        }
+        let (ty, tm, _) = s.date;
+        if s.view != (ty, tm) {
+            switch_view_month(&mut s, (ty, tm));
+            s.needs_anim = render::needs_anim(&g, &s);
+            drop(s);
+            area.queue_draw();
+        }
+        glib::ControlFlow::Break
+    });
+    *slot.borrow_mut() = Some(id);
+}
+
 fn tick(
     st: &Rc<RefCell<State>>,
     area: &gtk::DrawingArea,
@@ -656,10 +1066,20 @@ fn tick(
     let (hh, mi, ss) = (dt.hour(), dt.minute(), dt.second());
     s.clock = format!("{:02}:{:02}:{:02}", hh, mi, ss);
 
-    // 跨天重建日历：按日期变化判断，避免休眠/校时跳秒错过 00:00:00 后不再更新
+    // 跨天重建日历：按日期变化判断，避免休眠/校时跳秒错过 00:00:00 后不再更新。
+    // - 原本就在当前月：跟随跳到新的当前月（含跨月 1 号自动翻页）
+    // - 正在浏览其他月：保留浏览月，只更新真实今天标记与今日信息
     if s.date != (y, mo, d) {
+        let was_current = s.view == (s.date.0, s.date.1);
         s.date = (y, mo, d);
-        s.month = calendar::build(y, mo, d);
+        if was_current {
+            s.view = (y, mo);
+            s.month = calendar::build_view(y, mo, y, mo, d);
+        } else {
+            s.month = calendar::build_view(s.view.0, s.view.1, y, mo, d);
+        }
+        // 跨天瞬间若正在拖动，丢弃这次拖动（旧相邻月快照已不含新的今日标记）
+        s.cal_drag = None;
     }
 
     // 主题：6:00-20:00 亮色
@@ -851,7 +1271,13 @@ fn main() {
 
     let area = gtk::DrawingArea::new();
     area.set_can_focus(true);
-    area.add_events(gdk::EventMask::BUTTON_PRESS_MASK | gdk::EventMask::KEY_PRESS_MASK);
+    area.add_events(
+        gdk::EventMask::BUTTON_PRESS_MASK
+            | gdk::EventMask::BUTTON_MOTION_MASK
+            | gdk::EventMask::BUTTON_RELEASE_MASK
+            | gdk::EventMask::TOUCH_MASK
+            | gdk::EventMask::KEY_PRESS_MASK,
+    );
 
     // 数据通道要早于设置浮层建立（保存回调需要发送 Msg::Config）
     #[allow(deprecated)] // glib 的 async-channel 迁移会引入额外依赖，这里保持同步 channel
@@ -934,6 +1360,10 @@ fn main() {
     // ---- 输入 ----
     {
         let st = st.clone();
+        let st_press = st.clone();
+        // 翻到其他月份后的自动回归定时器槽：同一时刻最多一个 SourceId
+        let auto_ret: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+        let auto_ret_p = auto_ret.clone();
         let window2 = window.clone();
         let fs = fs.clone();
         area.connect_button_press_event(move |area, ev| {
@@ -944,7 +1374,7 @@ fn main() {
 
             // 左上角 20x20 隐形热区：手动切换昼夜
             if x < 20.0 && y < 20.0 {
-                let mut s = st.borrow_mut();
+                let mut s = st_press.borrow_mut();
                 s.theme_dark = !s.theme_dark;
                 s.manual = true;
                 let dark = s.theme_dark;
@@ -963,15 +1393,106 @@ fn main() {
                 return glib::Propagation::Stop;
             }
 
-            // 日历格子点击：选中高亮 30s
-            let hit = render::cell_at(&g, x, y, &st.borrow());
-            if let Some(key) = hit {
-                let mut s = st.borrow_mut();
-                s.selected = Some(key);
-                s.selected_until = Instant::now() + Duration::from_secs(30);
-                area.queue_draw();
+            // 日历区按下：开始跟踪拖动（松手时若没拖动则当作点击选中格子）
+            if ev.button() == 1 && calendar_press(&st_press, &auto_ret_p, &g, x, y) {
+                return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
+        });
+
+        // 拖动跟随：横向位移超过阈值才进入翻月状态；拖动中仍可拖回原点
+        let stm = st.clone();
+        area.connect_motion_notify_event(move |area, ev| {
+            let (x, y) = ev.position();
+            let alloc = area.allocation();
+            let g = render::geometry(alloc.width(), alloc.height());
+            if calendar_motion(&stm, area, &g, x, y) {
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+
+        // 松手结算：拖过阈值才换月；未激活的按下视为点击选中
+        let stm2 = st.clone();
+        let auto_ret_r = auto_ret.clone();
+        area.connect_button_release_event(move |area, _ev| {
+            let alloc = area.allocation();
+            let g = render::geometry(alloc.width(), alloc.height());
+            if calendar_release(&stm2, area, &auto_ret_r, &g) {
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+
+        // 触摸事件：与鼠标共用同一套按下/拖动/抬起状态机。
+        // 系统把触摸模拟成指针事件时交给鼠标路径，避免重复响应。
+        let st_touch = st.clone();
+        let auto_ret_touch = auto_ret.clone();
+        let touch_active = Rc::new(Cell::new(false));
+        let touch_seq: Rc<RefCell<Option<gdk::EventSequence>>> = Rc::new(RefCell::new(None));
+        area.connect_touch_event(move |area, ev| {
+            let Some(te) = ev.downcast_ref::<gdk::EventTouch>() else {
+                return glib::Propagation::Proceed;
+            };
+            if te.is_emulating_pointer() {
+                return glib::Propagation::Proceed;
+            }
+            let (x, y) = te.position();
+            let alloc = area.allocation();
+            let g = render::geometry(alloc.width(), alloc.height());
+            let seq = te.event_sequence();
+            let same_current = touch_active.get()
+                && match (touch_seq.borrow().as_ref(), seq.as_ref()) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => true,
+                    _ => false,
+                };
+            match ev.event_type() {
+                gdk::EventType::TouchBegin => {
+                    // 多指：只跟踪第一根落在日历上的手指
+                    if touch_active.get() {
+                        return glib::Propagation::Stop;
+                    }
+                    if calendar_press(&st_touch, &auto_ret_touch, &g, x, y) {
+                        touch_active.set(true);
+                        *touch_seq.borrow_mut() = seq;
+                        return glib::Propagation::Stop;
+                    }
+                    glib::Propagation::Proceed
+                }
+                gdk::EventType::TouchUpdate => {
+                    if !same_current {
+                        return glib::Propagation::Proceed;
+                    }
+                    if calendar_motion(&st_touch, area, &g, x, y) {
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
+                }
+                gdk::EventType::TouchEnd => {
+                    if !same_current {
+                        return glib::Propagation::Proceed;
+                    }
+                    touch_active.set(false);
+                    *touch_seq.borrow_mut() = None;
+                    if calendar_release(&st_touch, area, &auto_ret_touch, &g) {
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
+                }
+                gdk::EventType::TouchCancel => {
+                    if !same_current {
+                        return glib::Propagation::Proceed;
+                    }
+                    touch_active.set(false);
+                    *touch_seq.borrow_mut() = None;
+                    calendar_cancel(&st_touch, area, &auto_ret_touch, &g);
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            }
         });
     }
 
@@ -1027,15 +1548,15 @@ fn main() {
             glib::ControlFlow::Continue
         });
     }
-    // 更新检查：启动 30 秒后静默查一次，之后每 12 小时一次
+    // 自动更新：启动 30 秒后检查一次，之后每 30 分钟自动检查、下载、安装并重启
     {
         let tx1 = tx.clone();
         glib::timeout_add_local_once(Duration::from_secs(30), move || {
-            let _ = tx1.send(Msg::Tray(TrayCmd::CheckUpdate, None));
+            let _ = tx1.send(Msg::Tray(TrayCmd::AutoUpdate, None));
         });
         let tx2 = tx.clone();
-        glib::timeout_add_seconds_local(12 * 3600, move || {
-            let _ = tx2.send(Msg::Tray(TrayCmd::CheckUpdate, None));
+        glib::timeout_add_seconds_local(30 * 60, move || {
+            let _ = tx2.send(Msg::Tray(TrayCmd::AutoUpdate, None));
             glib::ControlFlow::Continue
         });
     }
@@ -1113,6 +1634,14 @@ fn main() {
                         s.upd_ready = false;
                         s.upd_busy = false;
                         s.upd_release = None;
+                    }
+                    UptEvent::AutoFound(r) => {
+                        eprintln!("[update] 自动更新：发现新版本 {}", r.version);
+                        s.upd_label = format!("正在下载更新 {}…", r.version);
+                        s.upd_ready = false;
+                        s.upd_busy = true;
+                        s.upd_release = Some(r.clone());
+                        spawn_update_download(tx4.clone(), r);
                     }
                     UptEvent::Downloading => {
                         s.upd_label = "正在下载更新…".into();
@@ -1266,6 +1795,9 @@ fn main() {
                         settings_token = token.clone();
                     }
                     TrayCmd::CheckUpdate => {
+                        if s.upd_busy {
+                            return glib::ControlFlow::Continue;
+                        }
                         s.upd_label = "检查更新中…".into();
                         s.upd_busy = true;
                         let tx = tx4.clone();
@@ -1283,6 +1815,28 @@ fn main() {
                             let _ = tx.send(Msg::Update(ev));
                         });
                     }
+                    TrayCmd::AutoUpdate => {
+                        // 忙（正在检查/下载/安装）时跳过本轮，避免重复安装
+                        if s.upd_busy {
+                            return glib::ControlFlow::Continue;
+                        }
+                        s.upd_label = "检查更新中…".into();
+                        s.upd_busy = true;
+                        let tx = tx4.clone();
+                        std::thread::spawn(move || {
+                            let ev = match update::latest_release() {
+                                Ok(r) => {
+                                    if update::is_newer(&r.version, &update::current_version()) {
+                                        UptEvent::AutoFound(r)
+                                    } else {
+                                        UptEvent::Found(None)
+                                    }
+                                }
+                                Err(e) => UptEvent::Failed(e),
+                            };
+                            let _ = tx.send(Msg::Update(ev));
+                        });
+                    }
                     TrayCmd::InstallUpdate => {
                         if s.upd_busy {
                             return glib::ControlFlow::Continue;
@@ -1290,14 +1844,7 @@ fn main() {
                         if let Some(rel) = s.upd_release.clone() {
                             s.upd_label = "正在下载更新…".into();
                             s.upd_busy = true;
-                            let tx = tx4.clone();
-                            std::thread::spawn(move || {
-                                let ev = match update::download_and_apply(&rel) {
-                                    Ok(p) => UptEvent::Installed(p),
-                                    Err(e) => UptEvent::Failed(e),
-                                };
-                                let _ = tx.send(Msg::Update(ev));
-                            });
+                            spawn_update_download(tx4.clone(), rel);
                         }
                     }
                 },
@@ -1417,4 +1964,17 @@ fn main() {
     }
 
     gtk::main();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_month_rolls_year_both_ways() {
+        assert_eq!(shift_month((2026, 1), -1), (2025, 12));
+        assert_eq!(shift_month((2026, 12), 1), (2027, 1));
+        assert_eq!(shift_month((2026, 12), -1), (2026, 11));
+        assert_eq!(shift_month((2026, 1), 1), (2026, 2));
+    }
 }
