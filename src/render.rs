@@ -425,8 +425,9 @@ pub fn geometry(w: i32, h: i32) -> Geometry {
     }
     let rh = rw * 9.0 / 16.0;
     Geometry {
+        // 水平居中，内容区垂直靠顶：屏幕比 16:9 更高时剩余空间全部留在下方
         rx: (sw - rw) / 2.0,
-        ry: (sh - rh) / 2.0,
+        ry: 0.0,
         rw,
         rh,
         u: rw / 100.0,
