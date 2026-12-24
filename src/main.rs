@@ -1,7 +1,10 @@
 mod calendar;
 mod config;
 mod effect;
-mod mqtt;
+mod ha;
+mod ha_api;
+mod ha_settings;
+mod ha_ui;
 mod render;
 mod settings;
 mod tray;
@@ -11,10 +14,10 @@ mod weather;
 use gtk::prelude::*;
 use gtk::{gdk, gdk_pixbuf, gio, glib};
 use std::cell::{Cell, OnceCell, RefCell};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use render::Backdrop;
@@ -31,7 +34,10 @@ fn load_bg() -> Option<gdk_pixbuf::Pixbuf> {
             if let Ok(pb) = gdk_pixbuf::Pixbuf::from_stream(&stream, gio::Cancellable::NONE) {
                 return Some(pb);
             }
-            eprintln!("[bg] 自定义背景无法解析，改用内置背景: {}", bg_path.display());
+            eprintln!(
+                "[bg] 自定义背景无法解析，改用内置背景: {}",
+                bg_path.display()
+            );
         }
     }
     let bytes = glib::Bytes::from_static(include_bytes!("../assets/bg-blur.jpg"));
@@ -84,11 +90,10 @@ pub struct State {
     pub cal_drag: Option<CalDrag>,
     pub weather: Option<weather::Weather>,
     pub icons: HashMap<String, u32>,
+    /// 右上角室内温湿度缓存（来源：智能家居配置选中的温湿度计）
     pub indoor_temp: Option<String>,
     pub indoor_hum: Option<String>,
-    /// 上次收到 MQTT 温湿度数据的时间 HH:MM:SS
     pub indoor_time: Option<String>,
-    pub mqtt_down: bool,
     pub selected: Option<String>,
     pub selected_until: Instant,
     pub weather_err: bool,
@@ -104,8 +109,16 @@ pub struct State {
     pub effect_force: bool,
     pub needs_anim: bool,
     pub anim: f64,
-    /// 天气/MQTT 等数据源配置（来自 ~/.config/life-panel/network.conf）
+    /// 天气数据源配置（来自 ~/.config/life-panel/network.conf）
     pub net: config::NetCfg,
+    /// 底部智能家居设备区（本地交互模型；绑定实体后叠加只读轮询结果）
+    pub ha: ha::Demo,
+    /// Home Assistant 只读连接配置
+    pub ha_cfg: config::HaCfg,
+    /// 最近一次只读轮询到的实体列表
+    pub ha_entities: Vec<ha_api::HaEntity>,
+    /// 最近一次只读轮询错误（用于避免重复刷日志）
+    pub ha_last_err: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -119,6 +132,8 @@ pub enum TrayCmd {
     ThemeDark,
     Refresh,
     Settings,
+    /// 打开智能家居设置（温湿度计选择 + 拖动布局）
+    HaSettings,
     CheckUpdate,
     InstallUpdate,
     /// 定时自动更新：检查 → 下载 → 自检替换 → 重启，无需用户点击
@@ -130,9 +145,10 @@ pub enum Msg {
     /// 刷新失败但保留旧数据（仅在界面上标一下）
     WeatherErr,
     Offset(i64),
-    Mqtt(mqtt::Event),
     Tray(TrayCmd, Option<String>),
     Config(config::NetCfg),
+    HaSettings(ha::Layout, config::HaCfg),
+    HaStates(Result<Vec<ha_api::HaEntity>, String>),
     Update(UptEvent),
 }
 
@@ -162,7 +178,7 @@ fn startup_pref_path() -> std::path::PathBuf {
     p
 }
 
-/// 启动时是否全屏；没有配置文件时按面板用途默认 true
+/// 启动时是否全屏；没有配置文件时默认 false（窗口模式启动，托盘仍可切全屏）
 fn load_startup_full() -> Option<bool> {
     std::fs::read_to_string(startup_pref_path())
         .ok()
@@ -204,10 +220,12 @@ fn install_icons_font() {
     }
     // 文件在但 fontconfig 缓存被清过时也要重建，否则图标会变成豆腐块
     if !font_installed(&path) {
-        let _ = std::process::Command::new("fc-cache").arg("-f").arg(&dir).output();
+        let _ = std::process::Command::new("fc-cache")
+            .arg("-f")
+            .arg(&dir)
+            .output();
     }
 }
-
 
 /// 后台下载更新、自检并替换当前文件（手动点击与自动更新共用）
 fn spawn_update_download(tx: glib::Sender<Msg>, rel: update::Release) {
@@ -240,6 +258,25 @@ fn now_local(offset_ms: i64) -> glib::DateTime {
     glib::DateTime::from_unix_local(secs).unwrap_or_else(|_| glib::DateTime::now_local().unwrap())
 }
 
+/// 右上角温湿度：只从智能家居当前选中的温湿度计读取；没有选中显示 --，不回退 MQTT
+fn indoor_from_ha(ha: &ha::Demo) -> (Option<String>, Option<String>, Option<String>) {
+    match ha.selected_sensor() {
+        Some((label, temp, hum)) => (
+            temp.map(|t| format!("{:.1}°", t)),
+            hum.map(|h| format!("{}%", h)),
+            Some(label),
+        ),
+        None => (None, None, None),
+    }
+}
+
+fn sync_indoor_from_ha(s: &mut State) {
+    let (temp, hum, label) = indoor_from_ha(&s.ha);
+    s.indoor_temp = temp;
+    s.indoor_hum = hum;
+    s.indoor_time = label;
+}
+
 fn make_state() -> State {
     let icons: HashMap<String, u32> = serde_json::from_str(ICON_JSON).unwrap_or_default();
     let now = glib::DateTime::now_local().unwrap();
@@ -252,9 +289,11 @@ fn make_state() -> State {
     if !manual {
         dark = auto_dark;
     }
+    let ha = ha::Demo::with_layout(ha::Layout::load());
+    let (indoor_temp, indoor_hum, indoor_time) = indoor_from_ha(&ha);
     State {
         theme_dark: dark,
-        startup_full: load_startup_full().unwrap_or(true),
+        startup_full: load_startup_full().unwrap_or(false),
         manual,
         prev_auto: if auto_dark { 1 } else { 0 },
         offset_ms: 0,
@@ -265,10 +304,9 @@ fn make_state() -> State {
         cal_drag: None,
         weather: None,
         icons,
-        indoor_temp: None,
-        indoor_hum: None,
-        indoor_time: None,
-        mqtt_down: false,
+        indoor_temp,
+        indoor_hum,
+        indoor_time,
         selected: None,
         selected_until: Instant::now(),
         weather_err: false,
@@ -283,6 +321,10 @@ fn make_state() -> State {
         needs_anim: false,
         anim: 0.0,
         net: config::NetCfg::load(),
+        ha,
+        ha_cfg: config::HaCfg::load(),
+        ha_entities: Vec::new(),
+        ha_last_err: None,
     }
 }
 
@@ -403,7 +445,10 @@ fn dump_year(year: i32) {
             .collect();
         months.insert(m.to_string(), serde_json::Value::Array(cells));
     }
-    println!("{}", serde_json::to_string(&serde_json::json!({ "year": year, "months": months })).unwrap());
+    println!(
+        "{}",
+        serde_json::to_string(&serde_json::json!({ "year": year, "months": months })).unwrap()
+    );
 }
 
 fn dump_json() {
@@ -459,7 +504,12 @@ fn dump() {
     let now = glib::DateTime::now_local().unwrap();
     let (y, m, d) = (now.year(), now.month(), now.day_of_month());
     let month = calendar::build(y, m, d);
-    println!("cells={} month={} zodiac_current={}", month.cells.len(), month.month, month.zodiac_current);
+    println!(
+        "cells={} month={} zodiac_current={}",
+        month.cells.len(),
+        month.month,
+        month.zodiac_current
+    );
     for r in 0..6 {
         let mut line = String::new();
         for c in 0..7 {
@@ -472,7 +522,13 @@ fn dump() {
                 } else {
                     cell.lunar.clone()
                 },
-                if cell.is_today { "*" } else if cell.accent { "#" } else { " " }
+                if cell.is_today {
+                    "*"
+                } else if cell.accent {
+                    "#"
+                } else {
+                    " "
+                }
             ));
             line.push(' ');
         }
@@ -482,10 +538,28 @@ fn dump() {
     let cfg = config::NetCfg::load();
     match weather::fetch_weather(&cfg, true, &|| false) {
         Some(w) => {
-            println!("weather: {} {}° {} icon={} {}~{} update={}",
-                w.city, w.temp, w.text, w.icon, w.min, w.max, w.update);
-            println!("daily({}): {:?}", w.daily.len(), w.daily.iter().take(3).map(|d| format!("{} {} {}~{} {}", d.week, d.date, d.tmin, d.tmax, d.text())).collect::<Vec<_>>());
-            println!("hourly({}): {:?}", w.hourly.len(), w.hourly.iter().take(3).map(|h| format!("{} {}° {}", h.hour, h.temp, h.text)).collect::<Vec<_>>());
+            println!(
+                "weather: {} {}° {} icon={} {}~{} update={}",
+                w.city, w.temp, w.text, w.icon, w.min, w.max, w.update
+            );
+            println!(
+                "daily({}): {:?}",
+                w.daily.len(),
+                w.daily
+                    .iter()
+                    .take(3)
+                    .map(|d| format!("{} {} {}~{} {}", d.week, d.date, d.tmin, d.tmax, d.text()))
+                    .collect::<Vec<_>>()
+            );
+            println!(
+                "hourly({}): {:?}",
+                w.hourly.len(),
+                w.hourly
+                    .iter()
+                    .take(3)
+                    .map(|h| format!("{} {}° {}", h.hour, h.temp, h.text))
+                    .collect::<Vec<_>>()
+            );
         }
         None => println!("weather: fetch failed"),
     }
@@ -583,6 +657,24 @@ fn open_settings(
     sui.show_with_token(&config::NetCfg::load(), token);
 }
 
+/// 打开智能家居设置窗口：必要时先退出全屏，避免被全屏面板遮挡
+fn open_ha_settings(
+    win: &gtk::Window,
+    fs: &Rc<Cell<bool>>,
+    was_full: &Rc<Cell<bool>>,
+    open: &Rc<Cell<bool>>,
+    sui: &ha_settings::HaSettingsUi,
+    layout: &ha::Layout,
+    token: Option<&str>,
+) {
+    open.set(true);
+    if fs.get() {
+        exit_to_window(win, fs);
+        was_full.set(true);
+    }
+    sui.show_with_layout(layout, token);
+}
+
 /// 解析 --effect rain|snow|sleet
 fn effect_arg(args: &[String]) -> Option<effect::Kind> {
     let i = args.iter().position(|a| a == "--effect")?;
@@ -594,23 +686,6 @@ fn effect_arg(args: &[String]) -> Option<effect::Kind> {
     })
 }
 
-fn mqtt_cfg(n: &config::NetCfg) -> mqtt::Cfg {
-    let topic = if n.mqtt_topic.trim().is_empty() {
-        "iot/dashboard/sensor/th".to_string()
-    } else {
-        n.mqtt_topic.trim().to_string()
-    };
-    mqtt::Cfg {
-        url: n.mqtt_url.trim().to_string(),
-        user: n.mqtt_user.trim().to_string(),
-        pass: n.mqtt_pass.clone(),
-        topic,
-    }
-}
-
-/// 拉一次天气：起一个短命线程做 HTTP，结果回主循环；正在拉时直接跳过
-/// busy 的 RAII 释放：线程结束后解除占位，但只在「自己仍是当前代际」时清，
-/// 避免旧线程退出时把新请求的占位一起清掉（那会让请求并发跑起来）
 struct BusyGuard {
     busy: Arc<AtomicBool>,
     gen: Arc<std::sync::atomic::AtomicU64>,
@@ -670,7 +745,43 @@ fn request_weather(
     });
 }
 
-/// 校时一次（HTTP SNTP）：同样只用一个短命线程
+fn request_ha_states(
+    tx: &glib::Sender<Msg>,
+    busy: &Arc<AtomicBool>,
+    gen: &Arc<std::sync::atomic::AtomicU64>,
+    cfg: config::HaCfg,
+    force: bool,
+) {
+    if !ha_api::configured(&cfg) {
+        gen.fetch_add(1, Ordering::SeqCst);
+        busy.store(false, Ordering::SeqCst);
+        return;
+    }
+    if !force && busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    busy.store(true, Ordering::SeqCst);
+    let my = gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let tx = tx.clone();
+    let busy = busy.clone();
+    let gen = gen.clone();
+    std::thread::spawn(move || {
+        let _guard = BusyGuard {
+            busy: busy.clone(),
+            gen: gen.clone(),
+            my,
+        };
+        if gen.load(Ordering::SeqCst) != my {
+            return;
+        }
+        let res = ha_api::fetch_states(&cfg);
+        if gen.load(Ordering::SeqCst) != my {
+            return;
+        }
+        let _ = tx.send(Msg::HaStates(res));
+    });
+}
+
 fn request_time_sync(tx: &glib::Sender<Msg>, busy: &Arc<AtomicBool>) {
     if busy.swap(true, Ordering::SeqCst) {
         return;
@@ -709,7 +820,6 @@ fn sync_tray_update(
     }
 }
 
-
 /// 日历区按下（鼠标左键 / 触摸按下共用）：命中日历区返回 true。
 fn calendar_press(
     st: &Rc<RefCell<State>>,
@@ -722,10 +832,7 @@ fn calendar_press(
         let s = st.borrow();
         let cg = render::cal_geom(g, &s);
         (
-            x >= cg.x0
-                && x <= cg.x0 + cg.cal_w
-                && y >= cg.cal_y
-                && y <= cg.cal_y + cg.total_h,
+            x >= cg.x0 && x <= cg.x0 + cg.cal_w && y >= cg.cal_y && y <= cg.cal_y + cg.total_h,
             s.view,
         )
     };
@@ -803,20 +910,8 @@ fn calendar_motion(
     if activated {
         s.selected = None;
         let (ty, tm, td) = s.date;
-        d.prev = Some(calendar::build_view(
-            d.prev_ym.0,
-            d.prev_ym.1,
-            ty,
-            tm,
-            td,
-        ));
-        d.next = Some(calendar::build_view(
-            d.next_ym.0,
-            d.next_ym.1,
-            ty,
-            tm,
-            td,
-        ));
+        d.prev = Some(calendar::build_view(d.prev_ym.0, d.prev_ym.1, ty, tm, td));
+        d.next = Some(calendar::build_view(d.next_ym.0, d.next_ym.1, ty, tm, td));
     }
     let moved = d.active != old_active || d.dx != old_dx || d.cancelled != old_cancelled;
     let dragging = d.active;
@@ -1000,6 +1095,261 @@ fn calendar_cancel(
     }
 }
 
+fn queue_ha_redraw(area: &gtk::DrawingArea, w: i32, h: i32, g: &render::Geometry) {
+    let _ = w;
+    let strip_top = g.ry + g.rh;
+    area.queue_draw_area(
+        (g.rx - 1.0) as i32,
+        (strip_top - 1.0) as i32,
+        (g.rw + 2.0).ceil() as i32,
+        (h as f64 - strip_top + 2.0).ceil() as i32,
+    );
+}
+
+fn ha_press(st: &Rc<RefCell<State>>, w: i32, h: i32, g: &render::Geometry, x: f64, y: f64) -> bool {
+    let Some(hg) = ha_ui::geom(w, h, g) else {
+        return false;
+    };
+    if x < g.rx || x > g.rx + g.rw || y < hg.strip_y || y > h as f64 {
+        return false;
+    }
+    let mut s = st.borrow_mut();
+    if s.ha.slide.is_some() {
+        return false;
+    }
+    let hit = ha_ui::hit_test(w, h, g, &s.ha, x, y);
+    s.ha.pointer = Some(ha::Pointer {
+        start_x: x,
+        start_y: y,
+        dx: 0.0,
+        dy: 0.0,
+        active: false,
+        cancelled: false,
+        hit,
+    });
+    true
+}
+
+fn ha_motion(
+    st: &Rc<RefCell<State>>,
+    area: &gtk::DrawingArea,
+    w: i32,
+    h: i32,
+    g: &render::Geometry,
+    x: f64,
+    y: f64,
+) -> bool {
+    let mut s = st.borrow_mut();
+    if s.ha.slide.is_some() {
+        return false;
+    }
+    let Some(mut p) = s.ha.pointer.take() else {
+        return false;
+    };
+    let Some(hg) = ha_ui::geom(w, h, g) else {
+        s.ha.pointer = Some(p);
+        return false;
+    };
+    let dx = x - p.start_x;
+    let dy = y - p.start_y;
+    let slop = (0.7 * g.u).max(6.0);
+    let old_dx = p.dx;
+    let old_active = p.active;
+    if !p.active {
+        if s.ha.detail_socket.is_none() && dx.abs() >= slop && dx.abs() > dy.abs() * 1.2 {
+            p.active = true;
+            p.hit = None;
+        } else if dx.abs() >= slop || dy.abs() >= slop {
+            p.cancelled = true;
+            p.hit = None;
+        }
+    }
+    if p.active {
+        let mut d = dx;
+        let can_prev = s.ha.page > 0;
+        let can_next = s.ha.page + 1 < s.ha.page_count();
+        if d > 0.0 && !can_prev {
+            d = (d * 0.25).min(hg.page_w * 0.18);
+        }
+        if d < 0.0 && !can_next {
+            d = (d * 0.25).max(-hg.page_w * 0.18);
+        }
+        p.dx = d.clamp(-hg.page_w, hg.page_w);
+        p.dy = dy;
+    }
+    let changed = p.active != old_active || p.dx != old_dx;
+    s.ha.pointer = Some(p);
+    drop(s);
+    if changed {
+        queue_ha_redraw(area, w, h, g);
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_ha_slide(
+    st: &Rc<RefCell<State>>,
+    area: &gtk::DrawingArea,
+    w: i32,
+    h: i32,
+    g: &render::Geometry,
+    from: f64,
+    target: f64,
+    target_page: Option<usize>,
+) {
+    if (target - from).abs() < 0.5 {
+        let mut s = st.borrow_mut();
+        s.ha.slide = None;
+        if let Some(p) = target_page {
+            let pc = s.ha.page_count();
+            s.ha.page = p.min(pc - 1);
+        }
+        drop(s);
+        queue_ha_redraw(area, w, h, g);
+        return;
+    }
+    let start = Instant::now();
+    {
+        let mut s = st.borrow_mut();
+        s.ha.slide = Some(ha::Slide {
+            from,
+            target,
+            target_page,
+            start,
+            duration_ms: 220.0,
+        });
+    }
+    queue_ha_redraw(area, w, h, g);
+    let st_t = st.clone();
+    let area_t = area.clone();
+    glib::timeout_add_local(Duration::from_millis(16), move || {
+        let alloc = area_t.allocation();
+        let (w, h) = (alloc.width(), alloc.height());
+        let g = render::geometry(w, h);
+        let mut s = st_t.borrow_mut();
+        let Some(sl) = s.ha.slide else {
+            return glib::ControlFlow::Break;
+        };
+        if sl.start != start {
+            return glib::ControlFlow::Break;
+        }
+        let done = sl.start.elapsed().as_secs_f64() * 1000.0 >= sl.duration_ms;
+        if done {
+            s.ha.slide = None;
+            if let Some(p) = sl.target_page {
+                let pc = s.ha.page_count();
+                s.ha.page = p.min(pc - 1);
+            }
+            drop(s);
+            queue_ha_redraw(&area_t, w, h, &g);
+            return glib::ControlFlow::Break;
+        }
+        drop(s);
+        queue_ha_redraw(&area_t, w, h, &g);
+        glib::ControlFlow::Continue
+    });
+}
+
+fn ha_release(
+    st: &Rc<RefCell<State>>,
+    area: &gtk::DrawingArea,
+    w: i32,
+    h: i32,
+    g: &render::Geometry,
+) -> bool {
+    let mut s = st.borrow_mut();
+    let Some(p) = s.ha.pointer.take() else {
+        return false;
+    };
+    if s.ha.slide.is_some() {
+        return true;
+    }
+    if p.active {
+        let Some(hg) = ha_ui::geom(w, h, g) else {
+            return true;
+        };
+        let threshold = hg.page_w * 0.12;
+        let target_page = if p.dx <= -threshold && s.ha.page + 1 < s.ha.page_count() {
+            Some(s.ha.page + 1)
+        } else if p.dx >= threshold && s.ha.page > 0 {
+            Some(s.ha.page - 1)
+        } else {
+            None
+        };
+        let target_dx = match target_page {
+            Some(t) if t > s.ha.page => -hg.page_w,
+            Some(_) => hg.page_w,
+            None => 0.0,
+        };
+        let from = p.dx;
+        drop(s);
+        start_ha_slide(st, area, w, h, g, from, target_dx, target_page);
+        return true;
+    }
+    let action = if p.cancelled { None } else { p.hit };
+    drop(s);
+    if let Some(act) = action {
+        execute_ha_action(st, area, w, h, g, act);
+    }
+    true
+}
+
+fn execute_ha_action(
+    st: &Rc<RefCell<State>>,
+    area: &gtk::DrawingArea,
+    w: i32,
+    h: i32,
+    g: &render::Geometry,
+    act: ha::Action,
+) {
+    let mut s = st.borrow_mut();
+    s.ha.apply(act);
+    let flash = s.ha.scene_flash;
+    drop(s);
+    queue_ha_redraw(area, w, h, g);
+    if let ha::Action::Scene(idx) = act {
+        if let Some((i, start)) = flash {
+            if i == idx {
+                let st2 = st.clone();
+                let area2 = area.clone();
+                glib::timeout_add_local_once(Duration::from_millis(1200), move || {
+                    let mut s = st2.borrow_mut();
+                    if s.ha
+                        .scene_flash
+                        .is_some_and(|(i, t)| i == idx && t == start)
+                    {
+                        s.ha.scene_flash = None;
+                        drop(s);
+                        let alloc = area2.allocation();
+                        let (w, h) = (alloc.width(), alloc.height());
+                        let g = render::geometry(w, h);
+                        queue_ha_redraw(&area2, w, h, &g);
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn ha_cancel(
+    st: &Rc<RefCell<State>>,
+    area: &gtk::DrawingArea,
+    w: i32,
+    h: i32,
+    g: &render::Geometry,
+) {
+    let mut s = st.borrow_mut();
+    let Some(p) = s.ha.pointer.take() else {
+        return;
+    };
+    if p.active {
+        drop(s);
+        start_ha_slide(st, area, w, h, g, p.dx, 0.0, None);
+    } else {
+        drop(s);
+    }
+}
+
 /// 切换正在浏览的月份并重建月历（保留真实今天信息）
 fn switch_view_month(s: &mut State, ym: (i32, i32)) {
     let (ty, tm, td) = s.date;
@@ -1138,7 +1488,13 @@ fn schedule_tick(
     let delay = (1000 - weather::now_ms() % 1000).clamp(1, 1000) as u64;
     glib::timeout_add_local(Duration::from_millis(delay), move || {
         tick(&st, &area, &tray_h, &tray_last, &fs);
-        schedule_tick(st.clone(), area.clone(), tray_h.clone(), tray_last.clone(), fs.clone());
+        schedule_tick(
+            st.clone(),
+            area.clone(),
+            tray_h.clone(),
+            tray_last.clone(),
+            fs.clone(),
+        );
         glib::ControlFlow::Break
     });
 }
@@ -1189,37 +1545,11 @@ fn main() {
         dump();
         return;
     }
-    if args.iter().any(|a| a == "--mqtt") {
-        #[allow(deprecated)] // glib 的 async-channel 迁移会引入额外依赖，这里保持同步 channel
-        #[allow(deprecated)]
-    let (tx, rx) = glib::MainContext::channel::<Msg>(glib::Priority::default());
-        mqtt::spawn(
-            mqtt_cfg(&config::NetCfg::load()),
-            Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            1,
-            move |ev| {
-                let _ = tx.send(Msg::Mqtt(ev));
-            },
-        );
-        let ml = glib::MainLoop::new(None, false);
-        let ml2 = ml.clone();
-        rx.attach(None, move |msg| {
-            match msg {
-                Msg::Mqtt(mqtt::Event::Data { temp, hum }) => eprintln!("[msg] data temp={:?} hum={:?}", temp, hum),
-                Msg::Mqtt(mqtt::Event::Status(s)) => eprintln!("[msg] status={}", s),
-                _ => {}
-            }
-            glib::ControlFlow::Continue
-        });
-        glib::timeout_add_seconds_local(60, move || {
-            ml2.quit();
-            glib::ControlFlow::Break
-        });
-        ml.run();
-        return;
-    }
     if let Some(i) = args.iter().position(|a| a == "--shot") {
-        let path = args.get(i + 1).cloned().unwrap_or_else(|| "/tmp/shot.png".into());
+        let path = args
+            .get(i + 1)
+            .cloned()
+            .unwrap_or_else(|| "/tmp/shot.png".into());
         let w = args.get(i + 2).and_then(|s| s.parse().ok()).unwrap_or(1600);
         let h = args.get(i + 3).and_then(|s| s.parse().ok()).unwrap_or(900);
         let dark = args.iter().any(|a| a == "--dark");
@@ -1246,7 +1576,8 @@ fn main() {
 
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
     window.set_title("Life Dashboard");
-    window.set_default_size(1600, 900);
+    // 默认非全屏窗口用 4:3，便于在窗口模式看到底部智能家居区（完整 16:9 面板 + 下方区域）
+    window.set_default_size(1280, 960);
     // 托盘可用时，关窗 = 收进托盘（进程继续跑）；没有托盘才真正退出
     let tray_ok = Rc::new(Cell::new(false));
     {
@@ -1290,7 +1621,7 @@ fn main() {
     } else if args.iter().any(|a| a == "--full") {
         true
     } else {
-        load_startup_full().unwrap_or(true)
+        load_startup_full().unwrap_or(false)
     };
     let fs = Rc::new(Cell::new(start_full));
 
@@ -1316,6 +1647,27 @@ fn main() {
             },
         )
     };
+    // 智能家居设置 = 独立窗口：右上角温湿度计 + 拖动布局 + 显示开关
+    let ha_was_full = Rc::new(Cell::new(false));
+    let ha_settings_open = Rc::new(Cell::new(false));
+    let ha_sui = {
+        let tx_s = tx.clone();
+        let win_p = window.clone();
+        let fs_p = fs.clone();
+        let was_p = ha_was_full.clone();
+        let open_p = ha_settings_open.clone();
+        ha_settings::HaSettingsUi::new(
+            move |layout, cfg| {
+                let _ = tx_s.send(Msg::HaSettings(layout, cfg));
+            },
+            move || {
+                open_p.set(false);
+                if was_p.replace(false) && !fs_p.get() {
+                    enter_fullscreen(&win_p, &fs_p);
+                }
+            },
+        )
+    };
     window.show_all();
 
     // --settings：启动即打开数据源设置（首次配置或排查时用）
@@ -1323,9 +1675,23 @@ fn main() {
     if start_with_settings {
         open_settings(&window, &fs, &was_full, &settings_open, &sui, None);
     }
+    // --ha-settings：启动即打开智能家居设置（布局/温湿度计选择预览）
+    let start_with_ha_settings = args.iter().any(|a| a == "--ha-settings");
+    if start_with_ha_settings {
+        let layout = st.borrow().ha.layout.clone();
+        open_ha_settings(
+            &window,
+            &fs,
+            &ha_was_full,
+            &ha_settings_open,
+            &ha_sui,
+            &layout,
+            None,
+        );
+    }
 
     // 延后进全屏：让窗口管理器先记住正常几何；若设置窗口开着则不抢焦点
-    if start_full && !start_with_settings {
+    if start_full && !start_with_settings && !start_with_ha_settings {
         let w = window.clone();
         let fs0 = fs.clone();
         let open0 = settings_open.clone();
@@ -1341,8 +1707,10 @@ fn main() {
     bd0.set_source(load_bg());
     let bd = Rc::new(RefCell::new(bd0));
     let tray_h: Rc<OnceCell<ksni::blocking::Handle<tray::LifeTray>>> = Rc::new(OnceCell::new());
-    let tray_last: Rc<Cell<(bool, bool, bool, bool)>> = Rc::new(Cell::new((false, false, false, false)));
-    let upd_last: Rc<RefCell<(String, bool, bool)>> = Rc::new(RefCell::new((String::new(), false, false)));
+    let tray_last: Rc<Cell<(bool, bool, bool, bool)>> =
+        Rc::new(Cell::new((false, false, false, false)));
+    let upd_last: Rc<RefCell<(String, bool, bool)>> =
+        Rc::new(RefCell::new((String::new(), false, false)));
 
     // ---- 绘制 ----
     {
@@ -1397,28 +1765,40 @@ fn main() {
             if ev.button() == 1 && calendar_press(&st_press, &auto_ret_p, &g, x, y) {
                 return glib::Propagation::Stop;
             }
-            glib::Propagation::Proceed
-        });
-
-        // 拖动跟随：横向位移超过阈值才进入翻月状态；拖动中仍可拖回原点
-        let stm = st.clone();
-        area.connect_motion_notify_event(move |area, ev| {
-            let (x, y) = ev.position();
-            let alloc = area.allocation();
-            let g = render::geometry(alloc.width(), alloc.height());
-            if calendar_motion(&stm, area, &g, x, y) {
+            // 底部智能家居区按下：卡片点击或左右拖动翻页
+            if ev.button() == 1 && ha_press(&st_press, w, h, &g, x, y) {
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
         });
 
-        // 松手结算：拖过阈值才换月；未激活的按下视为点击选中
+        // 拖动跟随：横向位移超过阈值才进入翻月/翻页状态
+        let stm = st.clone();
+        area.connect_motion_notify_event(move |area, ev| {
+            let (x, y) = ev.position();
+            let alloc = area.allocation();
+            let (w, h) = (alloc.width(), alloc.height());
+            let g = render::geometry(w, h);
+            if calendar_motion(&stm, area, &g, x, y) {
+                return glib::Propagation::Stop;
+            }
+            if ha_motion(&stm, area, w, h, &g, x, y) {
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+
+        // 松手结算：日历拖动切换月份，或智能家居页切换/卡片点击
         let stm2 = st.clone();
         let auto_ret_r = auto_ret.clone();
         area.connect_button_release_event(move |area, _ev| {
             let alloc = area.allocation();
-            let g = render::geometry(alloc.width(), alloc.height());
+            let (w, h) = (alloc.width(), alloc.height());
+            let g = render::geometry(w, h);
             if calendar_release(&stm2, area, &auto_ret_r, &g) {
+                return glib::Propagation::Stop;
+            }
+            if ha_release(&stm2, area, w, h, &g) {
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -1429,6 +1809,7 @@ fn main() {
         let st_touch = st.clone();
         let auto_ret_touch = auto_ret.clone();
         let touch_active = Rc::new(Cell::new(false));
+        let touch_owner = Rc::new(Cell::new(0u8));
         let touch_seq: Rc<RefCell<Option<gdk::EventSequence>>> = Rc::new(RefCell::new(None));
         area.connect_touch_event(move |area, ev| {
             let Some(te) = ev.downcast_ref::<gdk::EventTouch>() else {
@@ -1439,7 +1820,8 @@ fn main() {
             }
             let (x, y) = te.position();
             let alloc = area.allocation();
-            let g = render::geometry(alloc.width(), alloc.height());
+            let (w, h) = (alloc.width(), alloc.height());
+            let g = render::geometry(w, h);
             let seq = te.event_sequence();
             let same_current = touch_active.get()
                 && match (touch_seq.borrow().as_ref(), seq.as_ref()) {
@@ -1449,12 +1831,19 @@ fn main() {
                 };
             match ev.event_type() {
                 gdk::EventType::TouchBegin => {
-                    // 多指：只跟踪第一根落在日历上的手指
+                    // 多指：只跟踪第一根落在日历/智能家居区的手指
                     if touch_active.get() {
                         return glib::Propagation::Stop;
                     }
                     if calendar_press(&st_touch, &auto_ret_touch, &g, x, y) {
                         touch_active.set(true);
+                        touch_owner.set(1);
+                        *touch_seq.borrow_mut() = seq;
+                        return glib::Propagation::Stop;
+                    }
+                    if ha_press(&st_touch, w, h, &g, x, y) {
+                        touch_active.set(true);
+                        touch_owner.set(2);
                         *touch_seq.borrow_mut() = seq;
                         return glib::Propagation::Stop;
                     }
@@ -1464,7 +1853,12 @@ fn main() {
                     if !same_current {
                         return glib::Propagation::Proceed;
                     }
-                    if calendar_motion(&st_touch, area, &g, x, y) {
+                    let handled = match touch_owner.get() {
+                        1 => calendar_motion(&st_touch, area, &g, x, y),
+                        2 => ha_motion(&st_touch, area, w, h, &g, x, y),
+                        _ => false,
+                    };
+                    if handled {
                         glib::Propagation::Stop
                     } else {
                         glib::Propagation::Proceed
@@ -1474,9 +1868,16 @@ fn main() {
                     if !same_current {
                         return glib::Propagation::Proceed;
                     }
+                    let owner = touch_owner.get();
                     touch_active.set(false);
+                    touch_owner.set(0);
                     *touch_seq.borrow_mut() = None;
-                    if calendar_release(&st_touch, area, &auto_ret_touch, &g) {
+                    let handled = match owner {
+                        1 => calendar_release(&st_touch, area, &auto_ret_touch, &g),
+                        2 => ha_release(&st_touch, area, w, h, &g),
+                        _ => false,
+                    };
+                    if handled {
                         glib::Propagation::Stop
                     } else {
                         glib::Propagation::Proceed
@@ -1486,9 +1887,15 @@ fn main() {
                     if !same_current {
                         return glib::Propagation::Proceed;
                     }
+                    let owner = touch_owner.get();
                     touch_active.set(false);
+                    touch_owner.set(0);
                     *touch_seq.borrow_mut() = None;
-                    calendar_cancel(&st_touch, area, &auto_ret_touch, &g);
+                    match owner {
+                        1 => calendar_cancel(&st_touch, area, &auto_ret_touch, &g),
+                        2 => ha_cancel(&st_touch, area, w, h, &g),
+                        _ => {}
+                    }
                     glib::Propagation::Stop
                 }
                 _ => glib::Propagation::Proceed,
@@ -1548,6 +1955,32 @@ fn main() {
             glib::ControlFlow::Continue
         });
     }
+    // 智能家居：Home Assistant 只读轮询（未配置或未绑定时不请求）
+    let ha_busy = Arc::new(AtomicBool::new(false));
+    let ha_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    {
+        let tx1 = tx.clone();
+        let b1 = ha_busy.clone();
+        let g1 = ha_gen.clone();
+        let st1 = st.clone();
+        glib::timeout_add_local_once(Duration::from_secs(1), move || {
+            let cfg = st1.borrow().ha_cfg.clone();
+            if ha_api::configured(&cfg) {
+                request_ha_states(&tx1, &b1, &g1, cfg, false);
+            }
+        });
+        let tx2 = tx.clone();
+        let b2 = ha_busy.clone();
+        let g2 = ha_gen.clone();
+        let st2 = st.clone();
+        glib::timeout_add_seconds_local(2, move || {
+            let cfg = st2.borrow().ha_cfg.clone();
+            if ha_api::configured(&cfg) {
+                request_ha_states(&tx2, &b2, &g2, cfg, false);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
     // 自动更新：启动 30 秒后检查一次，之后每 30 分钟自动检查、下载、安装并重启
     {
         let tx1 = tx.clone();
@@ -1575,15 +2008,6 @@ fn main() {
             glib::ControlFlow::Continue
         });
     }
-    let mqtt_gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
-    {
-        let tx = tx.clone();
-        let cfg = mqtt_cfg(&st.borrow().net);
-        mqtt::spawn(cfg, mqtt_gen.clone(), 1, move |ev| {
-            let _ = tx.send(Msg::Mqtt(ev));
-        });
-    }
-
     {
         let st = st.clone();
         let area2 = area.clone();
@@ -1595,14 +2019,20 @@ fn main() {
         let sui4 = sui.clone();
         let was4 = was_full.clone();
         let open4 = settings_open.clone();
+        let hasui4 = ha_sui.clone();
+        let ha_was4 = ha_was_full.clone();
+        let ha_open4 = ha_settings_open.clone();
         let upd_last4 = upd_last.clone();
-        let gen4 = mqtt_gen.clone();
         let busy4 = weather_busy.clone();
         let genw4 = weather_gen.clone();
+        let habusy4 = ha_busy.clone();
+        let hagen4 = ha_gen.clone();
         rx.attach(None, move |msg| {
             let mut s = st.borrow_mut();
             let mut want_settings = false;
             let mut settings_token: Option<String> = None;
+            let mut want_ha_settings = false;
+            let mut ha_settings_token: Option<String> = None;
             match msg {
                 Msg::Weather(w) => {
                     // Some = 新数据；None = 配置变更后清空
@@ -1667,34 +2097,62 @@ fn main() {
                         request_weather(&tx4, &busy4, &genw4, cfg2, true, false);
                     }
                 }
-                Msg::Mqtt(ev) => match ev {
-                    mqtt::Event::Data { temp, hum } => {
-                        let now = now_local(s.offset_ms);
-                        s.indoor_time = Some(format!(
-                            "{:02}:{:02}:{:02}",
-                            now.hour(),
-                            now.minute(),
-                            now.second()
-                        ));
-                        if let Some(t) = temp {
-                            s.indoor_temp = Some(format!("{}°", t));
+                Msg::HaSettings(layout, cfg) => {
+                    let old_cfg = s.ha_cfg.clone();
+                    let was_enabled = ha_api::configured(&old_cfg);
+                    let enabled = ha_api::configured(&cfg);
+                    let cfg_changed = old_cfg != cfg;
+                    s.ha.set_layout(layout);
+                    s.ha.detail_socket = None;
+                    s.ha.detail_timer = None;
+                    s.ha.pointer = None;
+                    s.ha.slide = None;
+                    if cfg_changed {
+                        s.ha_cfg = cfg.clone();
+                        s.ha_last_err = None;
+                        if was_enabled && !enabled {
+                            // 关闭 HA 接入：停止轮询并回到本地模拟状态
+                            let layout = s.ha.layout.clone();
+                            s.ha = ha::Demo::with_layout(layout);
+                            s.ha_entities.clear();
+                            hagen4.fetch_add(1, Ordering::SeqCst);
+                            habusy4.store(false, Ordering::SeqCst);
+                        } else if enabled {
+                            request_ha_states(&tx4, &habusy4, &hagen4, cfg, true);
                         }
-                        if let Some(h) = hum {
-                            s.indoor_hum = Some(format!("{}%", h));
-                        }
-                        s.mqtt_down = false;
+                    } else if enabled {
+                        // 布局/绑定变化：先用缓存实体刷新展示，并立即再拉一次最新状态
+                        let entities = s.ha_entities.clone();
+                        ha_api::apply_to_demo(&mut s.ha, &entities);
+                        request_ha_states(&tx4, &habusy4, &hagen4, cfg.clone(), true);
                     }
-                    mqtt::Event::Status(ok) => {
-                        eprintln!("[mqtt] status connected={}", ok);
-                        s.mqtt_down = !ok;
+                    sync_indoor_from_ha(&mut s);
+                }
+                Msg::HaStates(res) => match res {
+                    Ok(entities) if !ha_api::configured(&s.ha_cfg) => {
+                        // 已关闭 HA 接入：丢弃迟到的轮询结果
+                        let _ = entities;
+                    }
+                    Ok(entities) => {
+                        if s.ha_last_err.is_some() {
+                            eprintln!("[ha] 只读轮询恢复");
+                        }
+                        s.ha_last_err = None;
+                        s.ha_entities = entities;
+                        let cached = s.ha_entities.clone();
+                        ha_api::apply_to_demo(&mut s.ha, &cached);
+                        sync_indoor_from_ha(&mut s);
+                    }
+                    Err(e) => {
+                        // 仅只读轮询失败：保留旧数据，错误变化时才记日志
+                        if s.ha_last_err.as_deref() != Some(e.as_str()) {
+                            eprintln!("[ha] 只读轮询失败：{e}");
+                            s.ha_last_err = Some(e);
+                        }
                     }
                 },
                 Msg::Config(cfg) => {
                     let old = s.net.clone();
-                    let mqtt_changed = old.mqtt_url.trim() != cfg.mqtt_url.trim()
-                        || old.mqtt_user.trim() != cfg.mqtt_user.trim()
-                        || old.mqtt_pass != cfg.mqtt_pass
-                        || old.mqtt_topic.trim() != cfg.mqtt_topic.trim();
                     let weather_changed = old.qweather_host.trim() != cfg.qweather_host.trim()
                         || old.qweather_kid.trim() != cfg.qweather_kid.trim()
                         || old.qweather_sub.trim() != cfg.qweather_sub.trim()
@@ -1702,16 +2160,6 @@ fn main() {
                         || old.loc_mode() != cfg.loc_mode()
                         || old.weather_location() != cfg.weather_location();
                     s.net = cfg;
-                    if mqtt_changed {
-                        s.indoor_temp = None;
-                        s.indoor_hum = None;
-                        s.indoor_time = None;
-                        let gen = gen4.fetch_add(1, Ordering::SeqCst) + 1;
-                        let tx = tx4.clone();
-                        mqtt::spawn(mqtt_cfg(&s.net), gen4.clone(), gen, move |ev| {
-                            let _ = tx.send(Msg::Mqtt(ev));
-                        });
-                    }
                     if weather_changed {
                         if weather::configured(&s.net) {
                             s.weather_err = false;
@@ -1740,6 +2188,9 @@ fn main() {
                         // 设置窗口开着且可能处于 always-on-top 层，先让出层级，保证主窗口能置顶
                         if settings_open.get() {
                             sui4.lower();
+                        }
+                        if ha_open4.get() {
+                            hasui4.lower();
                         }
                         bring_to_front(&window4, token.as_deref());
                         if fs4.get() {
@@ -1793,6 +2244,10 @@ fn main() {
                     TrayCmd::Settings => {
                         want_settings = true;
                         settings_token = token.clone();
+                    }
+                    TrayCmd::HaSettings => {
+                        want_ha_settings = true;
+                        ha_settings_token = token.clone();
                     }
                     TrayCmd::CheckUpdate => {
                         if s.upd_busy {
@@ -1862,6 +2317,18 @@ fn main() {
                     settings_token.as_deref(),
                 );
             }
+            if want_ha_settings {
+                let layout = st.borrow().ha.layout.clone();
+                open_ha_settings(
+                    &window4,
+                    &fs4,
+                    &ha_was4,
+                    &ha_open4,
+                    &hasui4,
+                    &layout,
+                    ha_settings_token.as_deref(),
+                );
+            }
             sync_tray(&tray_h4, &tray_last4, dark, manual, fs4.get(), startup_full);
             sync_tray_update(&tray_h4, &upd_last4, &upd_label, upd_ready, upd_busy);
             area2.queue_draw();
@@ -1883,7 +2350,13 @@ fn main() {
     }
 
     // ---- 时钟：对齐到整秒后每秒一次 ----
-    schedule_tick(st.clone(), area.clone(), tray_h.clone(), tray_last.clone(), fs.clone());
+    schedule_tick(
+        st.clone(),
+        area.clone(),
+        tray_h.clone(),
+        tray_last.clone(),
+        fs.clone(),
+    );
 
     // ---- 动画（赛博主温度流动渐变 / 雨雪特效 / 滚动文字） ----
     // 每 66ms 推进一步；步长加大让霓虹渐变/滚动等动画更快（原 0.066）
@@ -1919,7 +2392,12 @@ fn main() {
                 2 => {
                     let a = area.allocation();
                     let g = render::geometry(a.width(), a.height());
-                    area.queue_draw_area(g.rx as i32, g.ry as i32, (39.9 * g.u) as i32 + 2, g.rh as i32);
+                    area.queue_draw_area(
+                        g.rx as i32,
+                        g.ry as i32,
+                        (39.9 * g.u) as i32 + 2,
+                        g.rh as i32,
+                    );
                 }
                 3 => {
                     let a = area.allocation();
@@ -1933,7 +2411,12 @@ fn main() {
                         )
                     };
                     if need_marquee {
-                        area.queue_draw_area(g.rx as i32, g.ry as i32, (39.9 * g.u) as i32 + 2, g.rh as i32);
+                        area.queue_draw_area(
+                            g.rx as i32,
+                            g.ry as i32,
+                            (39.9 * g.u) as i32 + 2,
+                            g.rh as i32,
+                        );
                     } else {
                         // 时钟整体渐变：只重绘左栏上部时钟区域
                         area.queue_draw_area(

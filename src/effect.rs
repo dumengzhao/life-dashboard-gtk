@@ -83,7 +83,10 @@ impl Effect {
 
     fn rand(&mut self) -> f64 {
         // LCG，够用且零依赖
-        self.seed = self.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        self.seed = self
+            .seed
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223);
         (self.seed >> 8) as f64 / 16_777_216.0
     }
 
@@ -135,7 +138,16 @@ impl Effect {
                 let phase = self.rand() * std::f64::consts::TAU;
                 let rot = self.rand() * std::f64::consts::TAU;
                 let spin = (self.rand() - 0.5) * 0.9;
-                self.snow.push(Flake { x, y, r, speed, phase, rot, spin, shape });
+                self.snow.push(Flake {
+                    x,
+                    y,
+                    r,
+                    speed,
+                    phase,
+                    rot,
+                    spin,
+                    shape,
+                });
             }
         }
     }

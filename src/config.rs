@@ -1,4 +1,4 @@
-//! 数据源配置（和风天气直连 JWT / MQTT），存放在用户目录，源码与二进制里不含真实地址与凭据
+//! 数据源配置（和风天气直连 JWT），存放在用户目录，源码与二进制里不含真实地址与凭据
 use std::path::PathBuf;
 
 #[derive(Clone, Default)]
@@ -12,10 +12,6 @@ pub struct NetCfg {
     pub qweather_city: String,
     pub qweather_lat: String,
     pub qweather_lon: String,
-    pub mqtt_url: String,
-    pub mqtt_user: String,
-    pub mqtt_pass: String,
-    pub mqtt_topic: String,
 }
 
 impl NetCfg {
@@ -107,15 +103,8 @@ impl NetCfg {
                 "qweather_city" => cfg.qweather_city = v,
                 "qweather_lat" => cfg.qweather_lat = v,
                 "qweather_lon" => cfg.qweather_lon = v,
-                "mqtt_url" => cfg.mqtt_url = v,
-                "mqtt_user" => cfg.mqtt_user = v,
-                "mqtt_pass" => cfg.mqtt_pass = v,
-                "mqtt_topic" => cfg.mqtt_topic = v,
                 _ => {}
             }
-        }
-        if cfg.mqtt_topic.trim().is_empty() {
-            cfg.mqtt_topic = "iot/dashboard/sensor/th".to_string();
         }
         cfg
     }
@@ -131,11 +120,7 @@ impl NetCfg {
              qweather_loc_mode={}\n\
              qweather_city={}\n\
              qweather_lat={}\n\
-             qweather_lon={}\n\
-             mqtt_url={}\n\
-             mqtt_user={}\n\
-             mqtt_pass={}\n\
-             mqtt_topic={}\n",
+             qweather_lon={}\n",
             self.qweather_host.trim(),
             self.qweather_kid.trim(),
             self.qweather_sub.trim(),
@@ -144,14 +129,66 @@ impl NetCfg {
             self.qweather_city.trim(),
             self.qweather_lat.trim(),
             self.qweather_lon.trim(),
-            self.mqtt_url.trim(),
-            self.mqtt_user.trim(),
-            self.mqtt_pass.trim(),
-            if self.mqtt_topic.trim().is_empty() {
-                "iot/dashboard/sensor/th"
-            } else {
-                self.mqtt_topic.trim()
+        );
+        let tmp = path.with_extension("conf.tmp");
+        std::fs::write(&tmp, body)?;
+        set_private(&tmp);
+        std::fs::rename(&tmp, &path)?;
+        set_private(&path);
+        Ok(())
+    }
+}
+
+/// Home Assistant 只读连接配置；两者留空表示关闭 HA 接入
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct HaCfg {
+    pub url: String,
+    pub token: String,
+}
+
+pub fn ha_api_path() -> PathBuf {
+    let mut p = config_dir();
+    p.push("ha_api.conf");
+    p
+}
+
+impl HaCfg {
+    pub fn configured(&self) -> bool {
+        !self.url.trim().is_empty() && !self.token.trim().is_empty()
+    }
+
+    pub fn load() -> Self {
+        let mut cfg = HaCfg::default();
+        let Ok(text) = std::fs::read_to_string(ha_api_path()) else {
+            return cfg;
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
             }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let v = v.trim().to_string();
+            match k.trim() {
+                "ha_url" => cfg.url = v,
+                "ha_token" => cfg.token = v,
+                _ => {}
+            }
+        }
+        cfg
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = ha_api_path();
+        let body = format!(
+            "# Life Dashboard Home Assistant 连接配置（含访问令牌，权限 600，不要提交到任何仓库）\n\
+             # 留空即关闭 HA 接入；当前版本仅做只读轮询，不会向设备发送控制指令\n\
+             ha_url={}\n\
+             ha_token={}\n",
+            self.url.trim().replace(['\n', '\r'], ""),
+            self.token.trim().replace(['\n', '\r'], ""),
         );
         let tmp = path.with_extension("conf.tmp");
         std::fs::write(&tmp, body)?;

@@ -88,15 +88,16 @@ pub fn latest_release() -> Result<Release, String> {
     let tag = final_url
         .split("/tag/")
         .nth(1)
-        .map(|s| s.split(['?', '#']).next().unwrap_or(s).trim_end_matches('/').to_string())
+        .map(|s| {
+            s.split(['?', '#'])
+                .next()
+                .unwrap_or(s)
+                .trim_end_matches('/')
+                .to_string()
+        })
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("无法从 {final_url} 解析版本号"))?;
-    let asset = format!(
-        "{}/releases/download/{}/{}",
-        base(),
-        tag,
-        asset_name(&tag)
-    );
+    let asset = format!("{}/releases/download/{}/{}", base(), tag, asset_name(&tag));
 
     // 用 HEAD 拿真实大小（跟随重定向到资产存储），用于下载后的完整性检查
     let size = ureq::head(&asset)
@@ -140,8 +141,7 @@ fn smoke_ok(path: &std::path::Path, expected: &str) -> bool {
                 if let Some(mut r) = child.stdout.take() {
                     let _ = r.read_to_string(&mut out);
                 }
-                return out
-                    .contains(expected.trim().trim_start_matches('v'));
+                return out.contains(expected.trim().trim_start_matches('v'));
             }
             Ok(None) => {
                 if std::time::Instant::now() > deadline {
@@ -279,8 +279,7 @@ pub fn download_and_apply(rel: &Release) -> Result<PathBuf, String> {
     // 替换前先让新文件自报一次版本，跑不起来或版本不符就绝不覆盖现有包
     eprintln!(
         "[update] 下载完成 {} 字节（期望 {}），开始自检",
-        downloaded,
-        rel.size
+        downloaded, rel.size
     );
     if !smoke_ok(&tmp, &rel.version) {
         let _ = std::fs::remove_file(&tmp);

@@ -2,7 +2,9 @@
 use tyme4rs::tyme::solar::{SolarDay, SolarMonth};
 use tyme4rs::tyme::{Culture, Tyme};
 
-pub const ZODIAC: [&str; 12] = ["鼠", "牛", "虎", "兔", "龍", "蛇", "馬", "羊", "猴", "雞", "狗", "豬"];
+pub const ZODIAC: [&str; 12] = [
+    "鼠", "牛", "虎", "兔", "龍", "蛇", "馬", "羊", "猴", "雞", "狗", "豬",
+];
 
 const WEEKDAY_CN: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
 
@@ -177,14 +179,24 @@ fn day_cell(
     let wd = weekday_mon1(y, m, d); // 1..7
 
     let lunar = solar.get_lunar_day();
-    let lunar_fest = lunar.get_festival().map(|f| f.get_name()).unwrap_or_default();
+    let lunar_fest = lunar
+        .get_festival()
+        .map(|f| f.get_name())
+        .unwrap_or_default();
 
     // 节气日：与昨天比较节气名
     let term_today = solar.get_term().get_name();
     let term_yesterday = solar.next(-1).get_term().get_name();
-    let term = if term_today != term_yesterday { term_today } else { String::new() };
+    let term = if term_today != term_yesterday {
+        term_today
+    } else {
+        String::new()
+    };
 
-    let solar_fest = solar.get_festival().map(|f| f.get_name()).unwrap_or_default();
+    let solar_fest = solar
+        .get_festival()
+        .map(|f| f.get_name())
+        .unwrap_or_default();
 
     let key_md = format!("{}-{}", m, d);
     let mut lunar_items: Vec<String> = Vec::new();
@@ -273,13 +285,7 @@ pub fn build(year: i32, month: i32, day: i32) -> Month {
 
 /// 按要显示的月份构建日历：`view_y/view_m` 是正在浏览的月（决定月网格与生肖），
 /// `today_*` 是真实今天（只用于今日标记与「今日信息」，翻月后保持不变）。
-pub fn build_view(
-    view_y: i32,
-    view_m: i32,
-    today_y: i32,
-    today_m: i32,
-    today_d: i32,
-) -> Month {
+pub fn build_view(view_y: i32, view_m: i32, today_y: i32, today_m: i32, today_d: i32) -> Month {
     let cur = SolarMonth::from_ym(view_y as isize, view_m as usize);
     let (py, pm) = if view_m == 1 {
         (view_y - 1, 12)
@@ -304,21 +310,15 @@ pub fn build_view(
     if lead > 0 {
         let start = prev_days.len().saturating_sub(lead);
         for d in &prev_days[start..] {
-            cells.push(day_cell(
-                d, view_y, view_m, today_y, today_m, today_d,
-            ));
+            cells.push(day_cell(d, view_y, view_m, today_y, today_m, today_d));
         }
     }
     for d in &cur_days {
-        cells.push(day_cell(
-            d, view_y, view_m, today_y, today_m, today_d,
-        ));
+        cells.push(day_cell(d, view_y, view_m, today_y, today_m, today_d));
     }
     let rest = 42usize.saturating_sub(cells.len());
     for d in next_days.iter().take(rest) {
-        cells.push(day_cell(
-            d, view_y, view_m, today_y, today_m, today_d,
-        ));
+        cells.push(day_cell(d, view_y, view_m, today_y, today_m, today_d));
     }
 
     let zodiac_current = (((today_y - 4) % 12 + 12) % 12) as usize;

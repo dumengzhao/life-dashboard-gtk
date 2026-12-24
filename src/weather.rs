@@ -92,7 +92,10 @@ fn s(v: &Value, k: &str) -> String {
 
 fn normalize_host(raw: &str) -> Option<String> {
     let h = raw.trim().trim_end_matches('/');
-    let h = h.strip_prefix("https://").or_else(|| h.strip_prefix("http://")).unwrap_or(h);
+    let h = h
+        .strip_prefix("https://")
+        .or_else(|| h.strip_prefix("http://"))
+        .unwrap_or(h);
     if h.is_empty() {
         None
     } else {
@@ -117,7 +120,11 @@ fn b64url(data: &[u8]) -> String {
 fn make_jwt(cfg: &NetCfg) -> Result<String, String> {
     let kid = cfg.qweather_kid.trim();
     let sub = cfg.qweather_sub.trim();
-    let mut key: String = cfg.qweather_key.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut key: String = cfg
+        .qweather_key
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     key = key
         .replace("-----BEGINPRIVATEKEY-----", "")
         .replace("-----ENDPRIVATEKEY-----", "");
@@ -135,7 +142,11 @@ fn make_jwt(cfg: &NetCfg) -> Result<String, String> {
     let exp = iat + 86400;
     let header = serde_json::json!({ "alg": "EdDSA", "kid": kid }).to_string();
     let payload = serde_json::json!({ "sub": sub, "iat": iat, "exp": exp }).to_string();
-    let signing = format!("{}.{}", b64url(header.as_bytes()), b64url(payload.as_bytes()));
+    let signing = format!(
+        "{}.{}",
+        b64url(header.as_bytes()),
+        b64url(payload.as_bytes())
+    );
     let sig = pair.sign(signing.as_bytes());
     Ok(format!("{signing}.{}", b64url(sig.as_ref())))
 }
@@ -176,7 +187,12 @@ fn lookup_city(host: &str, token: &str, loc: &str, cancelled: &dyn Fn() -> bool)
     if cancelled() {
         return None;
     }
-    let v = qw_get(host, token, &format!("/geo/v2/city/lookup?location={loc}&lang=zh")).ok()?;
+    let v = qw_get(
+        host,
+        token,
+        &format!("/geo/v2/city/lookup?location={loc}&lang=zh"),
+    )
+    .ok()?;
     if cancelled() {
         return None;
     }
@@ -361,8 +377,12 @@ pub fn fetch_weather(cfg: &NetCfg, force: bool, cancelled: &dyn Fn() -> bool) ->
         }
     }
     let now_i = Instant::now();
-    let now_res = qw_get(&host, &token, &format!("/v7/weather/now?location={loc}&lang=zh"))
-        .and_then(|v| parse_now(&v, &mut wx));
+    let now_res = qw_get(
+        &host,
+        &token,
+        &format!("/v7/weather/now?location={loc}&lang=zh"),
+    )
+    .and_then(|v| parse_now(&v, &mut wx));
     if cancelled() {
         return None;
     }
@@ -371,8 +391,8 @@ pub fn fetch_weather(cfg: &NetCfg, force: bool, cancelled: &dyn Fn() -> bool) ->
         return None;
     }
     let today = today_mmdd();
-    let date_changed = !today.is_empty()
-        && wx.daily.first().map(|d| d.date.as_str()) != Some(today.as_str());
+    let date_changed =
+        !today.is_empty() && wx.daily.first().map(|d| d.date.as_str()) != Some(today.as_str());
     let need_daily = force
         || date_changed
         || daily_at.is_none_or(|t| now_i.duration_since(t) >= Duration::from_secs(3600));
@@ -380,8 +400,12 @@ pub fn fetch_weather(cfg: &NetCfg, force: bool, cancelled: &dyn Fn() -> bool) ->
         if cancelled() {
             return None;
         }
-        let res = qw_get(&host, &token, &format!("/v7/weather/7d?location={loc}&lang=zh"))
-            .and_then(|v| parse_daily(&v, &mut wx));
+        let res = qw_get(
+            &host,
+            &token,
+            &format!("/v7/weather/7d?location={loc}&lang=zh"),
+        )
+        .and_then(|v| parse_daily(&v, &mut wx));
         if cancelled() {
             return None;
         }
@@ -395,14 +419,18 @@ pub fn fetch_weather(cfg: &NetCfg, force: bool, cancelled: &dyn Fn() -> bool) ->
             }
         }
     }
-    let need_hourly = force
-        || hourly_at.is_none_or(|t| now_i.duration_since(t) >= Duration::from_secs(1800));
+    let need_hourly =
+        force || hourly_at.is_none_or(|t| now_i.duration_since(t) >= Duration::from_secs(1800));
     if need_hourly {
         if cancelled() {
             return None;
         }
-        let res = qw_get(&host, &token, &format!("/v7/weather/24h?location={loc}&lang=zh"))
-            .and_then(|v| parse_hourly(&v, &mut wx));
+        let res = qw_get(
+            &host,
+            &token,
+            &format!("/v7/weather/24h?location={loc}&lang=zh"),
+        )
+        .and_then(|v| parse_hourly(&v, &mut wx));
         if cancelled() {
             return None;
         }
@@ -454,7 +482,11 @@ fn ntp_offset(host: &str, timeout: std::time::Duration) -> Option<(i64, i64)> {
     use std::net::{ToSocketAddrs, UdpSocket};
     let addrs: Vec<_> = (host, 123u16).to_socket_addrs().ok()?.collect();
     for addr in addrs {
-        let bind = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+        let bind = if addr.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
         let sock = match UdpSocket::bind(bind) {
             Ok(s) => s,
             Err(_) => continue,

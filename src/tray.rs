@@ -103,7 +103,11 @@ impl Tray for LifeTray {
                 ..Default::default()
             }),
             MenuItem::Standard(StandardItem {
-                label: if self.fullscreen { "退出全屏".into() } else { "全屏显示".into() },
+                label: if self.fullscreen {
+                    "退出全屏".into()
+                } else {
+                    "全屏显示".into()
+                },
                 activate: Box::new(|t: &mut Self| t.send(TrayCmd::ToggleFullscreen)),
                 ..Default::default()
             }),
@@ -133,6 +137,11 @@ impl Tray for LifeTray {
                         t.send(TrayCmd::CheckUpdate)
                     }
                 }),
+                ..Default::default()
+            }),
+            MenuItem::Standard(StandardItem {
+                label: "智能家居设置…".into(),
+                activate: Box::new(|t: &mut Self| t.send(TrayCmd::HaSettings)),
                 ..Default::default()
             }),
             MenuItem::Standard(StandardItem {

@@ -54,10 +54,6 @@ pub struct SettingsUi {
     city: gtk::Entry,
     lat: gtk::Entry,
     lon: gtk::Entry,
-    mqtt_url: gtk::Entry,
-    user: gtk::Entry,
-    pass: gtk::Entry,
-    topic: gtk::Entry,
 }
 
 impl SettingsUi {
@@ -112,12 +108,7 @@ impl SettingsUi {
             e
         };
 
-        let host = add_field(
-            "和风 API Host",
-            "",
-            false,
-            "abcxyz.qweatherapi.com",
-        );
+        let host = add_field("和风 API Host", "", false, "abcxyz.qweatherapi.com");
         let kid = add_field("JWT 凭据 ID (kid)", "", false, "控制台凭据 ID");
         let sub = add_field("JWT 项目 ID (sub)", "", false, "控制台项目 ID");
         let key = add_field(
@@ -160,15 +151,6 @@ impl SettingsUi {
         grid.attach(&coord_label, 0, coord_row, 1, 1);
         grid.attach(&coord_box, 1, coord_row, 1, 1);
         row.set(coord_row + 1);
-        let mqtt_url = add_field("MQTT 地址", "", false, "wss://<服务器>/mqtt");
-        let user = add_field("MQTT 用户名", "", false, "只读账号");
-        let pass = add_field("MQTT 密码", "", true, "口令");
-        let topic = add_field(
-            "MQTT 主题",
-            "iot/dashboard/sensor/th",
-            false,
-            "iot/dashboard/sensor/th",
-        );
         card.add(&grid);
 
         {
@@ -184,15 +166,11 @@ impl SettingsUi {
             });
         }
 
-        let show_pass = gtk::CheckButton::with_label("显示密钥/密码");
+        let show_pass = gtk::CheckButton::with_label("显示密钥");
         show_pass.set_halign(gtk::Align::Start);
         show_pass.connect_toggled({
-            let pass = pass.clone();
             let key = key.clone();
-            move |c| {
-                pass.set_visibility(c.is_active());
-                key.set_visibility(c.is_active());
-            }
+            move |c| key.set_visibility(c.is_active())
         });
         card.add(&show_pass);
 
@@ -253,10 +231,6 @@ impl SettingsUi {
             let c = city.clone();
             let la = lat.clone();
             let lo = lon.clone();
-            let m = mqtt_url.clone();
-            let u = user.clone();
-            let p = pass.clone();
-            let t = topic.clone();
             let save_cb = Rc::new(on_save);
             let close2 = close.clone();
             let hint = hint.clone();
@@ -274,10 +248,6 @@ impl SettingsUi {
                     qweather_city: c.text().to_string(),
                     qweather_lat: la.text().to_string(),
                     qweather_lon: lo.text().to_string(),
-                    mqtt_url: m.text().to_string(),
-                    mqtt_user: u.text().to_string(),
-                    mqtt_pass: p.text().to_string(),
-                    mqtt_topic: t.text().to_string(),
                 };
                 if let Err(e) = cfg.save() {
                     eprintln!("[settings] 保存配置失败: {e}");
@@ -308,10 +278,6 @@ impl SettingsUi {
             city,
             lat,
             lon,
-            mqtt_url,
-            user,
-            pass,
-            topic,
         }
     }
 
@@ -372,15 +338,6 @@ impl SettingsUi {
         self.city.set_text(&cur.qweather_city);
         self.lat.set_text(&cur.qweather_lat);
         self.lon.set_text(&cur.qweather_lon);
-        self.mqtt_url.set_text(&cur.mqtt_url);
-        self.user.set_text(&cur.mqtt_user);
-        self.pass.set_text(&cur.mqtt_pass);
-        let topic = if cur.mqtt_topic.trim().is_empty() {
-            "iot/dashboard/sensor/th"
-        } else {
-            cur.mqtt_topic.as_str()
-        };
-        self.topic.set_text(topic);
         self.hint.set_text(&hint_text());
         self.present(token);
         if std::env::var_os("LIFE_DEBUG").is_some() {
