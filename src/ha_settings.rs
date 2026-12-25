@@ -621,7 +621,12 @@ fn regenerate_layout_from_devices(layout: &mut Layout, devices: &[HaDevice]) -> 
             continue;
         };
         if fresh
-            .add_entity_tile(&dev.primary.entity_id, kind, &dev.name)
+            .add_entity_tile_with_extra(
+                &dev.primary.entity_id,
+                kind,
+                &dev.name,
+                &dev.extra_entity_ids,
+            )
             .is_ok()
         {
             added += 1;
@@ -982,6 +987,7 @@ impl HaSettingsUi {
                             let del2 = del.clone();
                             let eid_cb = eid.clone();
                             let name_cb = name.clone();
+                            let extra_cb = dev.extra_entity_ids.clone();
                             let syncing = Rc::new(Cell::new(false));
                             cb.connect_toggled(move |c| {
                                 if syncing.get() {
@@ -999,8 +1005,9 @@ impl HaSettingsUi {
                                             Ok(s.layout.clone())
                                         }
                                         None if checked => {
-                                            match s.layout.add_entity_tile(&eid_cb, kind, &name_cb)
-                                            {
+                                            match s.layout.add_entity_tile_with_extra(
+                                                &eid_cb, kind, &name_cb, &extra_cb,
+                                            ) {
                                                 Ok(new_id) => {
                                                     if kind == TileKind::Sensor
                                                         && s.layout.sensor_id.is_none()

@@ -277,6 +277,8 @@ pub struct Tile {
     pub row: usize,
     /// 只读绑定的 Home Assistant entity_id；None 表示未绑定
     pub entity_id: Option<String>,
+    /// 同一设备附带的补充实体（如温湿度计的另一个温度/湿度实体）
+    pub extra_entity_ids: Vec<String>,
 }
 impl Tile {
     pub fn span(&self) -> (usize, usize) {
@@ -359,6 +361,17 @@ impl Layout {
                 .and_then(|x| x.as_str())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            let extra_entity_ids = t
+                .get("extra_entity_ids")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
             tiles.push(Tile {
                 id,
                 kind,
@@ -373,6 +386,7 @@ impl Layout {
                 col,
                 row,
                 entity_id,
+                extra_entity_ids,
             });
         }
         // 旧版本内置的演示/测试卡片（未绑定任何 HA 实体）不属于用户真实设备，迁移时清空
@@ -436,6 +450,16 @@ impl Layout {
         kind: TileKind,
         label: &str,
     ) -> Result<String, String> {
+        self.add_entity_tile_with_extra(entity_id, kind, label, &[])
+    }
+
+    pub fn add_entity_tile_with_extra(
+        &mut self,
+        entity_id: &str,
+        kind: TileKind,
+        label: &str,
+        extra_entity_ids: &[String],
+    ) -> Result<String, String> {
         let entity_id = entity_id.trim();
         if entity_id.is_empty() {
             return Err("实体 ID 为空".into());
@@ -473,6 +497,7 @@ impl Layout {
             col,
             row,
             entity_id: Some(entity_id.to_string()),
+            extra_entity_ids: extra_entity_ids.to_vec(),
         });
         if let Err(e) = self.validate() {
             self.tiles.pop();
@@ -539,6 +564,7 @@ impl Layout {
                     "col": t.col,
                     "row": t.row,
                     "entity_id": t.entity_id,
+                    "extra_entity_ids": t.extra_entity_ids,
                 })
             })
             .collect();
@@ -919,6 +945,7 @@ mod tests {
             col,
             row,
             entity_id: None,
+            extra_entity_ids: Vec::new(),
         };
         Layout {
             pages: 3,

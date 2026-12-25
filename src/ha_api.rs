@@ -22,6 +22,50 @@ pub struct HaDevice {
     pub primary: HaEntity,
     /// 该设备下识别到的受支持实体数量
     pub entity_count: usize,
+    /// 同设备需要合并到卡片上的补充实体（温湿度计的温度+湿度）
+    pub extra_entity_ids: Vec<String>,
+}
+
+fn is_temp_entity(e: &HaEntity) -> bool {
+    let dc = e
+        .attributes
+        .get("device_class")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let unit = e.unit.to_ascii_lowercase();
+    dc.eq_ignore_ascii_case("temperature")
+        || unit.contains("°c")
+        || unit.contains('℃')
+        || unit.contains("°f")
+        || unit == "c"
+        || e.attributes.get("temperature").is_some()
+        || e.attributes.get("current_temperature").is_some()
+}
+
+fn is_humidity_entity(e: &HaEntity) -> bool {
+    let dc = e
+        .attributes
+        .get("device_class")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if dc.eq_ignore_ascii_case("humidity") {
+        return true;
+    }
+    // 有明确非湿度 device_class（如 battery）的不按名称猜测
+    if !dc.is_empty() {
+        return false;
+    }
+    let unit = e.unit.to_ascii_lowercase();
+    if unit != "%" && unit != "％" {
+        return false;
+    }
+    let id = e.entity_id.to_ascii_lowercase();
+    let name = e.name.to_ascii_lowercase();
+    id.contains("humid")
+        || name.contains("humidity")
+        || name.contains("相对湿度")
+        || name.contains(" 湿度")
+        || name == "湿度"
 }
 
 /// 由支持面板卡片的实体域推导卡片类型
@@ -32,19 +76,7 @@ pub fn entity_kind(e: &HaEntity) -> Option<TileKind> {
         "switch" => Some(TileKind::Socket),
         "scene" | "script" => Some(TileKind::Scene),
         "camera" => Some(TileKind::Camera),
-        "sensor" => {
-            let unit = e.unit.to_ascii_lowercase();
-            let temp_or_hum = unit.contains("°c")
-                || unit.contains('℃')
-                || unit.contains("°f")
-                || unit == "%"
-                || unit == "％"
-                || e.attributes.get("temperature").is_some()
-                || e.attributes.get("current_temperature").is_some()
-                || e.attributes.get("humidity").is_some()
-                || e.attributes.get("current_humidity").is_some();
-            temp_or_hum.then_some(TileKind::Sensor)
-        }
+        "sensor" => (is_temp_entity(e) || is_humidity_entity(e)).then_some(TileKind::Sensor),
         "media_player" => {
             let hint = format!("{} {}", e.entity_id, e.name).to_ascii_lowercase();
             let is_tv = e
@@ -225,6 +257,20 @@ fn ws_command(ws: &mut Ws, id: u64, kind: &str) -> Result<Value, String> {
     }
 }
 
+fn entity_priority(e: &HaEntity) -> u8 {
+    match entity_kind(e) {
+        Some(TileKind::Sensor) => {
+            if is_temp_entity(e) {
+                7
+            } else {
+                8
+            }
+        }
+        Some(kind) => kind_priority(kind),
+        None => 99,
+    }
+}
+
 fn kind_priority(kind: TileKind) -> u8 {
     match kind {
         TileKind::Ac => 0,
@@ -290,12 +336,25 @@ fn build_devices_from_registry(
             let Some(grp) = groups.get(id) else {
                 continue;
             };
-            let Some(primary) = grp
-                .iter()
-                .min_by_key(|e| entity_kind(e).map(kind_priority).unwrap_or(99))
-                .cloned()
-            else {
+            let Some(primary) = grp.iter().min_by_key(|e| entity_priority(e)).cloned() else {
                 continue;
+            };
+            // 温湿度计设备：温度主控 + 湿度补充（或反过来），避免同设备其他传感器互相覆盖
+            let extra_entity_ids = if entity_kind(&primary) == Some(TileKind::Sensor) {
+                let primary_is_temp = is_temp_entity(&primary);
+                grp.iter()
+                    .filter(|e| {
+                        e.entity_id != primary.entity_id
+                            && if primary_is_temp {
+                                is_humidity_entity(e) && !is_temp_entity(e)
+                            } else {
+                                is_temp_entity(e) && !is_humidity_entity(e)
+                            }
+                    })
+                    .map(|e| e.entity_id.clone())
+                    .collect()
+            } else {
+                Vec::new()
             };
             for e in grp {
                 used.insert(e.entity_id.clone());
@@ -341,6 +400,7 @@ fn build_devices_from_registry(
                 model,
                 primary,
                 entity_count: grp.len(),
+                extra_entity_ids,
             });
         }
     }
@@ -360,6 +420,7 @@ fn build_devices_from_registry(
             model: String::new(),
             primary: e.clone(),
             entity_count: 1,
+            extra_entity_ids: Vec::new(),
         });
     }
     out.sort_by(|a, b| {
@@ -427,9 +488,54 @@ pub fn fetch_snapshot(cfg: &HaCfg) -> Result<(Vec<HaEntity>, Vec<HaDevice>), Str
 }
 
 /// 将只读轮询结果写入本地展示模型；未绑定或无对应实体的卡片保持原值
+fn apply_sensor_entity(sensor: &mut ha::Sensor, e: &HaEntity) {
+    let mut have_temp = false;
+    if let Some(v) = e.attr_f64(&["temperature", "current_temperature"]) {
+        sensor.temp_c = Some(v);
+        have_temp = true;
+    }
+    if let Some(v) = e.attr_f64(&["humidity", "current_humidity"]) {
+        sensor.hum = Some(v.round().clamp(0.0, 100.0) as i32);
+    }
+    if let Ok(v) = e.state.trim().parse::<f64>() {
+        let unit = e.unit.to_ascii_lowercase();
+        if unit.contains("°c") || unit.contains('℃') || unit == "c" {
+            if !have_temp {
+                sensor.temp_c = Some(v);
+            }
+        } else if unit.contains("°f") || unit == "f" {
+            if !have_temp {
+                sensor.temp_c = Some((v - 32.0) * 5.0 / 9.0);
+            }
+        } else if unit == "%" || unit == "％" {
+            sensor.hum = Some(v.round().clamp(0.0, 100.0) as i32);
+        }
+    }
+}
+
 pub fn apply_to_demo(d: &mut ha::Demo, entities: &[HaEntity]) {
     let find = |id: &str| entities.iter().find(|e| e.entity_id == id);
     for tile in &d.layout.tiles {
+        if tile.kind == TileKind::Sensor {
+            let Some(ha::DeviceState::Sensor(sensor)) = d.states.get_mut(&tile.id) else {
+                continue;
+            };
+            let mut ids: Vec<&str> = Vec::new();
+            if let Some(id) = tile.entity_id.as_deref() {
+                ids.push(id);
+            }
+            for x in &tile.extra_entity_ids {
+                ids.push(x.as_str());
+            }
+            for id in ids {
+                let Some(e) = find(id) else { continue };
+                if !valid_state(&e.state) {
+                    continue;
+                }
+                apply_sensor_entity(sensor, e);
+            }
+            continue;
+        }
         let Some(id) = tile.entity_id.as_deref() else {
             continue;
         };
@@ -503,30 +609,7 @@ pub fn apply_to_demo(d: &mut ha::Demo, entities: &[HaEntity]) {
                     .attr_f64(&["water_level", "water_pct", "water_percent"])
                     .map(|v| v.round().clamp(0.0, 100.0) as i32);
             }
-            ha::DeviceState::Sensor(sensor) => {
-                let mut have_temp = false;
-                if let Some(v) = e.attr_f64(&["temperature", "current_temperature"]) {
-                    sensor.temp_c = Some(v);
-                    have_temp = true;
-                }
-                if let Some(v) = e.attr_f64(&["humidity", "current_humidity"]) {
-                    sensor.hum = Some(v.round().clamp(0.0, 100.0) as i32);
-                }
-                if let Ok(v) = e.state.trim().parse::<f64>() {
-                    let unit = e.unit.to_ascii_lowercase();
-                    if unit.contains("°c") || unit.contains('℃') || unit == "c" {
-                        if !have_temp {
-                            sensor.temp_c = Some(v);
-                        }
-                    } else if unit.contains("°f") || unit == "f" {
-                        if !have_temp {
-                            sensor.temp_c = Some((v - 32.0) * 5.0 / 9.0);
-                        }
-                    } else if unit == "%" || unit == "％" {
-                        sensor.hum = Some(v.round().clamp(0.0, 100.0) as i32);
-                    }
-                }
-            }
+            ha::DeviceState::Sensor(_) => {}
             ha::DeviceState::Socket(sock) => {
                 sock.on = e.state == "on";
                 if sock.on {
@@ -590,6 +673,7 @@ mod tests {
             col,
             row: 0,
             entity_id: None,
+            extra_entity_ids: Vec::new(),
         };
         Layout {
             pages: 1,
@@ -889,5 +973,87 @@ mod tests {
         assert_eq!(h.target_rh, 70);
         assert_eq!(h.mode, ha::HumMode::Strong);
         assert_eq!(h.water_pct, None);
+    }
+
+    #[test]
+    fn sensor_card_combines_temperature_and_humidity_entities() {
+        assert!(entity_kind(&HaEntity {
+            entity_id: "sensor.mini_battery_level".into(),
+            state: "100".into(),
+            name: "电池电量".into(),
+            unit: "%".into(),
+            attributes: json!({"device_class":"battery"}),
+        })
+        .is_none());
+        let mut layout = test_layout();
+        for t in &mut layout.tiles {
+            if t.id == "sensor_living" {
+                t.entity_id = Some("sensor.mini_temperature".into());
+                t.extra_entity_ids = vec!["sensor.mini_relative_humidity".into()];
+            }
+        }
+        let mut d = ha::Demo::with_layout(layout);
+        let entities = vec![
+            HaEntity {
+                entity_id: "sensor.mini_temperature".into(),
+                state: "15.0".into(),
+                name: "温度".into(),
+                unit: "°C".into(),
+                attributes: json!({"device_class":"temperature"}),
+            },
+            HaEntity {
+                entity_id: "sensor.mini_relative_humidity".into(),
+                state: "71".into(),
+                name: "相对湿度".into(),
+                unit: "%".into(),
+                attributes: json!({"device_class":"humidity"}),
+            },
+        ];
+        apply_to_demo(&mut d, &entities);
+        let Some(ha::DeviceState::Sensor(s)) = d.states.get("sensor_living") else {
+            panic!("sensor missing");
+        };
+        assert_eq!(s.temp_c, Some(15.0));
+        assert_eq!(s.hum, Some(71));
+    }
+
+    #[test]
+    fn device_registry_groups_temp_humidity_device() {
+        let states = vec![
+            HaEntity {
+                entity_id: "sensor.mini_temperature".into(),
+                state: "15.0".into(),
+                name: "温湿度计 温度".into(),
+                unit: "°C".into(),
+                attributes: json!({"device_class":"temperature"}),
+            },
+            HaEntity {
+                entity_id: "sensor.mini_humidity".into(),
+                state: "71".into(),
+                name: "温湿度计 相对湿度".into(),
+                unit: "%".into(),
+                attributes: json!({"device_class":"humidity"}),
+            },
+            HaEntity {
+                entity_id: "sensor.mini_battery_level".into(),
+                state: "100".into(),
+                name: "温湿度计 电池电量".into(),
+                unit: "%".into(),
+                attributes: json!({"device_class":"battery"}),
+            },
+        ];
+        let dev_list = json!([{"id":"dev_th","name":"米家温湿度计"}]);
+        let ent_list = json!([
+            {"entity_id":"sensor.mini_temperature","device_id":"dev_th"},
+            {"entity_id":"sensor.mini_humidity","device_id":"dev_th"},
+            {"entity_id":"sensor.mini_battery_level","device_id":"dev_th"}
+        ]);
+        let devices = build_devices_from_registry(&dev_list, &ent_list, &states).unwrap();
+        assert_eq!(devices.len(), 1);
+        let d = &devices[0];
+        assert_eq!(d.name, "米家温湿度计");
+        assert_eq!(d.primary.entity_id, "sensor.mini_temperature");
+        assert_eq!(d.extra_entity_ids, vec!["sensor.mini_humidity"]);
+        assert_eq!(d.entity_count, 2);
     }
 }
