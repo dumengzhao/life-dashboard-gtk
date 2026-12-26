@@ -23,18 +23,23 @@ impl AcMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FanSpeed {
     Auto,
-    Low,
-    Mid,
-    High,
+    /// 1..=7 档
+    Level(u8),
 }
 impl FanSpeed {
-    pub const ALL: [FanSpeed; 4] = [FanSpeed::Auto, FanSpeed::Low, FanSpeed::Mid, FanSpeed::High];
-    pub fn label(self) -> &'static str {
+    pub fn step(self, delta: i32) -> Self {
         match self {
-            FanSpeed::Auto => "自动",
-            FanSpeed::Low => "低风",
-            FanSpeed::Mid => "中风",
-            FanSpeed::High => "高风",
+            FanSpeed::Auto => {
+                if delta >= 0 {
+                    FanSpeed::Level(1)
+                } else {
+                    FanSpeed::Level(7)
+                }
+            }
+            FanSpeed::Level(n) => {
+                let next = (n as i32 + delta).clamp(1, 7) as u8;
+                FanSpeed::Level(next)
+            }
         }
     }
 }
@@ -44,14 +49,21 @@ pub enum HumMode {
     Smart,
     Sleep,
     Strong,
+    Dry,
 }
 impl HumMode {
-    pub const ALL: [HumMode; 3] = [HumMode::Smart, HumMode::Sleep, HumMode::Strong];
+    pub const ALL: [HumMode; 4] = [
+        HumMode::Smart,
+        HumMode::Sleep,
+        HumMode::Strong,
+        HumMode::Dry,
+    ];
     pub fn label(self) -> &'static str {
         match self {
-            HumMode::Smart => "智能",
+            HumMode::Smart => "恒湿",
             HumMode::Sleep => "睡眠",
             HumMode::Strong => "强力",
+            HumMode::Dry => "风干",
         }
     }
 }
@@ -59,20 +71,41 @@ impl HumMode {
 #[derive(Clone)]
 pub struct Ac {
     pub on: bool,
-    pub room_c: f64,
-    pub target: i32,
-    pub mode: AcMode,
-    pub fan: FanSpeed,
+    /// 未提供的 HA 属性保持 None，界面显示 --，不伪造数值
+    pub room_c: Option<f64>,
+    pub target: Option<f64>,
+    pub mode: Option<AcMode>,
+    pub fan: Option<FanSpeed>,
+    /// HA 能力范围
+    pub available_fan_modes: Vec<String>,
+    pub min_temp: Option<f64>,
+    pub max_temp: Option<f64>,
+    pub temp_step: Option<f64>,
 }
 
 #[derive(Clone)]
 pub struct Humidifier {
     pub on: bool,
-    pub room_rh: i32,
-    pub target_rh: i32,
-    pub mode: HumMode,
-    /// 水箱水位（HA 实体未提供时为 None，不显示假数据）
-    pub water_pct: Option<i32>,
+    pub room_rh: Option<i32>,
+    pub target_rh: Option<i32>,
+    pub mode: Option<HumMode>,
+    /// 加湿滤芯剩余率（%）；HA 未提供时为 None
+    pub filter_life_pct: Option<i32>,
+    /// 自清洁状态原始值（Ready / In Progress / Finished）
+    pub self_clean: Option<String>,
+    /// 自清洁剩余时间（分钟）
+    pub clean_left_min: Option<i32>,
+    /// 故障/状态枚举（正常 / 缺水 / 电机故障等）
+    pub fault: Option<String>,
+    /// 缺水报警状态
+    pub water_shortage: bool,
+    /// HA 自清洁开始/停止按钮实体 id
+    pub self_clean_start_entity: Option<String>,
+    pub self_clean_stop_entity: Option<String>,
+    /// HA 提供的可选模式、目标湿度范围
+    pub available_modes: Vec<String>,
+    pub min_humidity: Option<i32>,
+    pub max_humidity: Option<i32>,
 }
 
 #[derive(Clone)]
@@ -80,14 +113,29 @@ pub struct Sensor {
     /// 未获取到对应实体/属性时保持 None，界面显示 --，不伪造数值
     pub temp_c: Option<f64>,
     pub hum: Option<i32>,
+    /// 同设备电池电量（%）
+    pub battery_pct: Option<i32>,
 }
 
 #[derive(Clone)]
 pub struct Socket {
     pub name: String,
     pub on: bool,
-    pub power_w: f64,
-    pub today_kwh: f64,
+    pub power_w: Option<f64>,
+    pub today_kwh: Option<f64>,
+    pub month_kwh: Option<f64>,
+    /// 最近 7 天用电量（kWh），按时间顺序最后一项为今天
+    pub week_kwh: Vec<f64>,
+    /// 最近 7 天对应的星期标签（一..日）
+    pub week_labels: Vec<String>,
+    /// 同设备用于查询统计的用电量实体
+    pub energy_entity: Option<String>,
+    /// 同设备实时功率实体（用于按小时统计积分计算真实用电量）
+    pub power_entity: Option<String>,
+    /// 设备温度（°C）
+    pub temp_c: Option<f64>,
+    /// 物理控制锁/童锁是否上锁
+    pub locked: bool,
 }
 
 #[derive(Clone)]
@@ -98,13 +146,16 @@ pub struct Scene {
 #[derive(Clone)]
 pub struct Tv {
     pub on: bool,
-    pub volume: i32,
+    pub volume: Option<i32>,
+    /// 实际信号源名称；HA 未提供时为 None
+    pub source: Option<String>,
+    /// 本地模拟动作循环用的索引
     pub source_idx: usize,
 }
 impl Tv {
     pub const SOURCES: [&'static str; 3] = ["HDMI 1", "HDMI 2", "投屏"];
-    pub fn source(&self) -> &'static str {
-        Self::SOURCES[self.source_idx % Self::SOURCES.len()]
+    pub fn source(&self) -> &str {
+        self.source.as_deref().unwrap_or("--")
     }
 }
 
@@ -112,13 +163,18 @@ impl Tv {
 pub struct Speaker {
     pub on: bool,
     pub playing: bool,
-    pub volume: i32,
+    pub volume: Option<i32>,
+    /// 媒体标题（或 标题 · 艺术家）；HA 未提供时为 None
+    pub track_text: Option<String>,
+    /// 本地模拟动作循环用的索引
     pub track_idx: usize,
+    pub position: Option<f64>,
+    pub duration: Option<f64>,
 }
 impl Speaker {
     pub const TRACKS: [&'static str; 3] = ["轻音乐 · 客厅", "新闻播报 · 客厅", "雨声白噪音"];
-    pub fn track(&self) -> &'static str {
-        Self::TRACKS[self.track_idx % Self::TRACKS.len()]
+    pub fn track(&self) -> &str {
+        self.track_text.as_deref().unwrap_or("--")
     }
 }
 
@@ -126,6 +182,10 @@ impl Speaker {
 pub struct Camera {
     pub name: String,
     pub online: bool,
+    pub brand: Option<String>,
+    pub model: Option<String>,
+    pub resolution: Option<String>,
+    pub fps: Option<String>,
 }
 
 /// 每张卡片独立的运行时状态（按 Layout Tile.id 存储，支持同类型多设备）
@@ -157,46 +217,75 @@ impl DeviceState {
     pub fn new(kind: TileKind, label: &str) -> Self {
         match kind {
             TileKind::Ac => DeviceState::Ac(Ac {
-                on: true,
-                room_c: 24.6,
-                target: 26,
-                mode: AcMode::Cool,
-                fan: FanSpeed::Auto,
+                on: false,
+                room_c: None,
+                target: None,
+                mode: None,
+                fan: None,
+                available_fan_modes: Vec::new(),
+                min_temp: Some(16.0),
+                max_temp: Some(30.0),
+                temp_step: Some(1.0),
             }),
             TileKind::Humidifier => DeviceState::Humidifier(Humidifier {
-                on: true,
-                room_rh: 48,
-                target_rh: 55,
-                mode: HumMode::Smart,
-                water_pct: None,
+                on: false,
+                room_rh: None,
+                target_rh: None,
+                mode: None,
+                filter_life_pct: None,
+                self_clean: None,
+                clean_left_min: None,
+                fault: None,
+                water_shortage: false,
+                self_clean_start_entity: None,
+                self_clean_stop_entity: None,
+                available_modes: Vec::new(),
+                min_humidity: Some(30),
+                max_humidity: Some(80),
             }),
             TileKind::Sensor => DeviceState::Sensor(Sensor {
                 temp_c: None,
                 hum: None,
+                battery_pct: None,
             }),
             TileKind::Socket => DeviceState::Socket(Socket {
                 name: label.to_string(),
                 on: false,
-                power_w: 0.0,
-                today_kwh: 0.0,
+                power_w: None,
+                today_kwh: None,
+                month_kwh: None,
+                week_kwh: Vec::new(),
+                week_labels: Vec::new(),
+                energy_entity: None,
+                power_entity: None,
+                temp_c: None,
+                locked: false,
             }),
             TileKind::Scene => DeviceState::Scene(Scene {
                 name: label.to_string(),
             }),
             TileKind::Tv => DeviceState::Tv(Tv {
-                on: true,
-                volume: 18,
+                on: false,
+                volume: None,
+                source: None,
                 source_idx: 0,
             }),
             TileKind::Speaker => DeviceState::Speaker(Speaker {
-                on: true,
-                playing: true,
-                volume: 24,
+                on: false,
+                playing: false,
+                volume: None,
+                track_text: None,
                 track_idx: 0,
+                position: None,
+                duration: None,
             }),
             TileKind::Camera => DeviceState::Camera(Camera {
                 name: label.to_string(),
-                online: true,
+                online: false,
+                brand: None,
+                model: None,
+                resolution: None,
+                fps: None,
             }),
         }
     }
@@ -247,7 +336,7 @@ impl TileKind {
         match self {
             TileKind::Ac => (10, 4),
             TileKind::Humidifier => (8, 4),
-            TileKind::Sensor | TileKind::Socket | TileKind::Scene => (2, 2),
+            TileKind::Sensor | TileKind::Socket | TileKind::Scene => (3, 2),
             TileKind::Tv | TileKind::Speaker | TileKind::Camera => (8, 4),
         }
     }
@@ -600,12 +689,15 @@ pub enum Action {
     AcTempDec(usize),
     AcTempInc(usize),
     AcMode(usize, usize),
-    AcFan(usize, usize),
+    AcFanStep(usize, i32),
+    AcFanAuto(usize),
     HumPower(usize),
     HumTargetDec(usize),
     HumTargetInc(usize),
     HumMode(usize, usize),
+    HumSelfClean(usize),
     SocketOpen(usize),
+    SocketToggle(usize),
     Scene(usize),
     TvPower(usize),
     TvVolDec(usize),
@@ -672,22 +764,7 @@ impl Default for Demo {
         let layout = Layout::default();
         let mut states = std::collections::HashMap::new();
         for tile in &layout.tiles {
-            let mut st = DeviceState::new(tile.kind, &tile.label);
-            if let DeviceState::Socket(sock) = &mut st {
-                match tile.id.as_str() {
-                    "socket_living" => {
-                        sock.on = true;
-                        sock.power_w = 42.6;
-                        sock.today_kwh = 0.38;
-                    }
-                    "socket_study" => {
-                        sock.on = false;
-                        sock.power_w = 0.0;
-                        sock.today_kwh = 0.12;
-                    }
-                    _ => {}
-                }
-            }
+            let st = DeviceState::new(tile.kind, &tile.label);
             states.insert(tile.id.clone(), st);
         }
         Self {
@@ -798,26 +875,35 @@ impl Demo {
             }
             Action::AcTempDec(idx) => {
                 if let Some(DeviceState::Ac(a)) = self.state_mut_at(idx) {
-                    a.target = (a.target - 1).clamp(16, 30);
+                    if let Some(t) = a.target {
+                        a.target = Some((t - 1.0).clamp(16.0, 30.0));
+                    }
                 }
             }
             Action::AcTempInc(idx) => {
                 if let Some(DeviceState::Ac(a)) = self.state_mut_at(idx) {
-                    a.target = (a.target + 1).clamp(16, 30);
+                    if let Some(t) = a.target {
+                        a.target = Some((t + 1.0).clamp(16.0, 30.0));
+                    }
                 }
             }
             Action::AcMode(idx, i) => {
                 if let Some(DeviceState::Ac(a)) = self.state_mut_at(idx) {
                     if let Some(m) = AcMode::ALL.get(i) {
-                        a.mode = *m;
+                        a.mode = Some(*m);
                     }
                 }
             }
-            Action::AcFan(idx, i) => {
+            Action::AcFanStep(idx, delta) => {
                 if let Some(DeviceState::Ac(a)) = self.state_mut_at(idx) {
-                    if let Some(f) = FanSpeed::ALL.get(i) {
-                        a.fan = *f;
+                    if let Some(f) = a.fan {
+                        a.fan = Some(f.step(delta));
                     }
+                }
+            }
+            Action::AcFanAuto(idx) => {
+                if let Some(DeviceState::Ac(a)) = self.state_mut_at(idx) {
+                    a.fan = Some(FanSpeed::Auto);
                 }
             }
             Action::HumPower(idx) => {
@@ -827,19 +913,30 @@ impl Demo {
             }
             Action::HumTargetDec(idx) => {
                 if let Some(DeviceState::Humidifier(h)) = self.state_mut_at(idx) {
-                    h.target_rh = (h.target_rh - 5).clamp(30, 80);
+                    if let Some(v) = h.target_rh {
+                        h.target_rh = Some((v - 5).clamp(30, 80));
+                    }
                 }
             }
             Action::HumTargetInc(idx) => {
                 if let Some(DeviceState::Humidifier(h)) = self.state_mut_at(idx) {
-                    h.target_rh = (h.target_rh + 5).clamp(30, 80);
+                    if let Some(v) = h.target_rh {
+                        h.target_rh = Some((v + 5).clamp(30, 80));
+                    }
                 }
             }
             Action::HumMode(idx, i) => {
                 if let Some(DeviceState::Humidifier(h)) = self.state_mut_at(idx) {
                     if let Some(m) = HumMode::ALL.get(i) {
-                        h.mode = *m;
+                        h.mode = Some(*m);
                     }
+                }
+            }
+            Action::HumSelfClean(_) => {}
+            Action::SocketToggle(idx) => {
+                if let Some(DeviceState::Socket(sock)) = self.state_mut_at(idx) {
+                    sock.on = !sock.on;
+                    sock.power_w = Some(if sock.on { 114.0 } else { 0.0 });
                 }
             }
             Action::SocketOpen(idx) => {
@@ -860,17 +957,22 @@ impl Demo {
             }
             Action::TvVolDec(idx) => {
                 if let Some(DeviceState::Tv(t)) = self.state_mut_at(idx) {
-                    t.volume = (t.volume - 1).clamp(0, 50);
+                    if let Some(v) = t.volume {
+                        t.volume = Some((v - 1).clamp(0, 50));
+                    }
                 }
             }
             Action::TvVolInc(idx) => {
                 if let Some(DeviceState::Tv(t)) = self.state_mut_at(idx) {
-                    t.volume = (t.volume + 1).clamp(0, 50);
+                    if let Some(v) = t.volume {
+                        t.volume = Some((v + 1).clamp(0, 50));
+                    }
                 }
             }
             Action::TvSource(idx) => {
                 if let Some(DeviceState::Tv(t)) = self.state_mut_at(idx) {
                     t.source_idx = (t.source_idx + 1) % Tv::SOURCES.len();
+                    t.source = Some(Tv::SOURCES[t.source_idx].to_string());
                 }
             }
             Action::SpeakerPower(idx) => {
@@ -892,21 +994,27 @@ impl Demo {
                 if let Some(DeviceState::Speaker(sp)) = self.state_mut_at(idx) {
                     sp.track_idx =
                         (sp.track_idx + Speaker::TRACKS.len() - 1) % Speaker::TRACKS.len();
+                    sp.track_text = Some(Speaker::TRACKS[sp.track_idx].to_string());
                 }
             }
             Action::SpeakerNext(idx) => {
                 if let Some(DeviceState::Speaker(sp)) = self.state_mut_at(idx) {
                     sp.track_idx = (sp.track_idx + 1) % Speaker::TRACKS.len();
+                    sp.track_text = Some(Speaker::TRACKS[sp.track_idx].to_string());
                 }
             }
             Action::SpeakerVolDec(idx) => {
                 if let Some(DeviceState::Speaker(sp)) = self.state_mut_at(idx) {
-                    sp.volume = (sp.volume - 1).clamp(0, 40);
+                    if let Some(v) = sp.volume {
+                        sp.volume = Some((v - 1).clamp(0, 40));
+                    }
                 }
             }
             Action::SpeakerVolInc(idx) => {
                 if let Some(DeviceState::Speaker(sp)) = self.state_mut_at(idx) {
-                    sp.volume = (sp.volume + 1).clamp(0, 40);
+                    if let Some(v) = sp.volume {
+                        sp.volume = Some((v + 1).clamp(0, 40));
+                    }
                 }
             }
             Action::DetailBack => self.detail_socket = None,
@@ -914,7 +1022,7 @@ impl Demo {
                 if let Some(i) = self.detail_socket {
                     if let Some(DeviceState::Socket(sock)) = self.state_mut_at(i) {
                         sock.on = !sock.on;
-                        sock.power_w = if sock.on { 42.6 } else { 0.0 };
+                        sock.power_w = Some(if sock.on { 42.6 } else { 0.0 });
                     }
                 }
             }
@@ -962,11 +1070,11 @@ mod tests {
                     0,
                 ),
                 tile("sensor_living", TileKind::Sensor, 0, "客厅温湿度", 0, 18, 0),
-                tile("socket_living", TileKind::Socket, 0, "客厅插座", 0, 20, 0),
-                tile("socket_study", TileKind::Socket, 1, "书房插座", 0, 22, 0),
-                tile("scene_home", TileKind::Scene, 0, "回家模式", 0, 18, 2),
-                tile("scene_movie", TileKind::Scene, 1, "观影模式", 0, 20, 2),
-                tile("scene_sleep", TileKind::Scene, 2, "睡眠模式", 0, 22, 2),
+                tile("socket_living", TileKind::Socket, 0, "客厅插座", 0, 21, 0),
+                tile("socket_study", TileKind::Socket, 1, "书房插座", 0, 18, 2),
+                tile("scene_home", TileKind::Scene, 0, "回家模式", 0, 21, 2),
+                tile("scene_movie", TileKind::Scene, 1, "观影模式", 2, 0, 0),
+                tile("scene_sleep", TileKind::Scene, 2, "睡眠模式", 2, 3, 0),
                 tile("tv_living", TileKind::Tv, 0, "客厅电视", 1, 0, 0),
                 tile("speaker_living", TileKind::Speaker, 0, "客厅音箱", 1, 8, 0),
                 tile("camera_living", TileKind::Camera, 0, "客厅摄像机", 1, 16, 0),
@@ -981,6 +1089,22 @@ mod tests {
     #[test]
     fn demo_actions_drive_layout_state() {
         let mut d = Demo::with_layout(test_layout());
+        if let Some(DeviceState::Ac(ac)) = d.states.get_mut("ac_living") {
+            ac.on = true;
+            ac.room_c = Some(24.6);
+            ac.target = Some(26.0);
+            ac.mode = Some(AcMode::Cool);
+            ac.fan = Some(FanSpeed::Auto);
+        }
+        if let Some(DeviceState::Humidifier(h)) = d.states.get_mut("humid_living") {
+            h.on = true;
+            h.target_rh = Some(55);
+            h.mode = Some(HumMode::Smart);
+        }
+        if let Some(DeviceState::Speaker(sp)) = d.states.get_mut("speaker_living") {
+            sp.on = true;
+            sp.playing = true;
+        }
         assert_eq!(d.page, 0);
         d.apply(Action::PageNext);
         assert_eq!(d.page, 1);
@@ -1000,23 +1124,29 @@ mod tests {
         let target = ac.target;
         d.apply(Action::AcTempInc(ac_i));
         d.apply(Action::AcMode(ac_i, 1));
-        d.apply(Action::AcFan(ac_i, 3));
+        d.apply(Action::AcFanStep(ac_i, 3));
         d.apply(Action::AcPower(ac_i));
         let Some(DeviceState::Ac(ac)) = d.states.get("ac_living") else {
             panic!("ac state missing");
         };
-        assert_eq!(ac.target, target + 1);
-        assert_eq!(ac.mode, AcMode::Heat);
-        assert_eq!(ac.fan, FanSpeed::High);
+        assert_eq!(ac.target, target.map(|t| t + 1.0));
+        assert_eq!(ac.mode, Some(AcMode::Heat));
+        assert_eq!(ac.fan, Some(FanSpeed::Level(1)));
         assert!(!ac.on);
+        d.apply(Action::AcFanStep(ac_i, 2));
+        d.apply(Action::AcFanAuto(ac_i));
+        let Some(DeviceState::Ac(ac)) = d.states.get("ac_living") else {
+            panic!("ac state missing");
+        };
+        assert_eq!(ac.fan, Some(FanSpeed::Auto));
 
         d.apply(Action::HumTargetInc(hum_i));
         d.apply(Action::HumMode(hum_i, 2));
         let Some(DeviceState::Humidifier(h)) = d.states.get("humid_living") else {
             panic!("humid state missing");
         };
-        assert_eq!(h.target_rh, 60);
-        assert_eq!(h.mode, HumMode::Strong);
+        assert_eq!(h.target_rh, Some(60));
+        assert_eq!(h.mode, Some(HumMode::Strong));
 
         d.apply(Action::SocketOpen(sock_i));
         assert_eq!(d.detail_socket, Some(sock_i));
@@ -1029,7 +1159,7 @@ mod tests {
             panic!("socket state missing");
         };
         assert_eq!(sock.on, !was_on);
-        assert_eq!(sock.power_w, if sock.on { 42.6 } else { 0.0 });
+        assert_eq!(sock.power_w, Some(if sock.on { 42.6 } else { 0.0 }));
         d.apply(Action::SocketTimer(1));
         assert_eq!(d.detail_timer, Some(30));
         d.apply(Action::SocketTimer(3));

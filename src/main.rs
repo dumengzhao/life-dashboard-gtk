@@ -115,10 +115,12 @@ pub struct State {
     pub ha: ha::Demo,
     /// Home Assistant 只读连接配置
     pub ha_cfg: config::HaCfg,
-    /// 最近一次只读轮询到的实体列表
-    pub ha_entities: Vec<ha_api::HaEntity>,
+    /// 最新的实体状态缓存（WebSocket 事件 / REST 兜底共同更新）
+    pub ha_entities: HashMap<String, ha_api::HaEntity>,
     /// 最近一次只读轮询错误（用于避免重复刷日志）
     pub ha_last_err: Option<String>,
+    /// 主线程消息发送器（用于自清洁按钮异步调用后刷新状态）
+    pub ha_tx: Option<glib::Sender<Msg>>,
 }
 
 #[derive(Clone, Copy)]
@@ -149,6 +151,16 @@ pub enum Msg {
     Config(config::NetCfg),
     HaSettings(ha::Layout, config::HaCfg),
     HaStates(Result<Vec<ha_api::HaEntity>, String>),
+    /// 启动时一次性的设备注册表快照：用于自动迁移旧布局绑定
+    HaBootSnapshot(Result<(Vec<ha_api::HaEntity>, Vec<ha_api::HaDevice>), String>),
+    /// 自清洁按钮调用结果
+    HaActionDone(Result<(), String>),
+    /// WebSocket state_changed 推送的单个实体状态
+    HaEntityUpdate(ha_api::HaEntity),
+    /// WebSocket 订阅成功/重连成功，触发一次全量兜底刷新
+    HaWsConnected,
+    /// 插座用电量统计结果
+    HaSocketStats(Vec<(String, Result<ha_api::EnergyStats, String>)>),
     Update(UptEvent),
 }
 
@@ -323,8 +335,9 @@ fn make_state() -> State {
         net: config::NetCfg::load(),
         ha,
         ha_cfg: config::HaCfg::load(),
-        ha_entities: Vec::new(),
+        ha_entities: HashMap::new(),
         ha_last_err: None,
+        ha_tx: None,
     }
 }
 
@@ -742,6 +755,62 @@ fn request_weather(
                 }
             }
         }
+    });
+}
+
+fn spawn_ha_ws(tx: glib::Sender<Msg>, gen: Arc<std::sync::atomic::AtomicU64>, cfg: config::HaCfg) {
+    let my = gen.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        let tx_state = tx.clone();
+        let tx_conn = tx.clone();
+        ha_api::subscribe_states(
+            &cfg,
+            &gen,
+            my,
+            &mut |entity| {
+                let _ = tx_state.send(Msg::HaEntityUpdate(entity));
+            },
+            &mut || {
+                let _ = tx_conn.send(Msg::HaWsConnected);
+            },
+            &mut |err| eprintln!("[ha] WebSocket：{err}"),
+        );
+    });
+}
+
+fn socket_stats_targets(s: &State) -> Vec<(String, String, bool)> {
+    let mut out: Vec<(String, String, bool)> = Vec::new();
+    for tile in &s.ha.layout.tiles {
+        if let Some(ha::DeviceState::Socket(sock)) = s.ha.states.get(&tile.id) {
+            if let Some(pid) = &sock.power_entity {
+                out.push((tile.id.clone(), pid.clone(), true));
+            } else if let Some(eid) = &sock.energy_entity {
+                out.push((tile.id.clone(), eid.clone(), false));
+            }
+        }
+    }
+    out
+}
+
+fn request_socket_stats(
+    tx: &glib::Sender<Msg>,
+    busy: &Arc<AtomicBool>,
+    cfg: config::HaCfg,
+    targets: Vec<(String, String, bool)>,
+) {
+    if targets.is_empty() || busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let tx = tx.clone();
+    let busy = busy.clone();
+    std::thread::spawn(move || {
+        let mut out = Vec::with_capacity(targets.len());
+        for (tile_id, eid, hourly) in targets {
+            let res = ha_api::fetch_socket_energy(&cfg, &eid, hourly);
+            out.push((tile_id, res));
+        }
+        busy.store(false, Ordering::SeqCst);
+        let _ = tx.send(Msg::HaSocketStats(out));
     });
 }
 
@@ -1302,10 +1371,252 @@ fn execute_ha_action(
     g: &render::Geometry,
     act: ha::Action,
 ) {
-    let mut s = st.borrow_mut();
-    s.ha.apply(act);
-    let flash = s.ha.scene_flash;
-    drop(s);
+    let mut flash = None;
+    let mut control: Option<(config::HaCfg, String, String, serde_json::Value)> = None;
+    {
+        let mut s = st.borrow_mut();
+        let handled = match act {
+            ha::Action::HumPower(idx)
+            | ha::Action::HumTargetDec(idx)
+            | ha::Action::HumTargetInc(idx)
+            | ha::Action::HumMode(idx, _)
+            | ha::Action::HumSelfClean(idx) => {
+                let mut h_control = None;
+                let mut bound = false;
+                if let Some(tile) = s.ha.layout.tiles.get(idx) {
+                    if let Some(eid) = tile.entity_id.as_deref() {
+                        bound = true;
+                        if let Some(ha::DeviceState::Humidifier(hum)) = s.ha.states.get(&tile.id) {
+                            let cfg = s.ha_cfg.clone();
+                            match act {
+                                ha::Action::HumPower(_) => {
+                                    let svc = if hum.on { "turn_off" } else { "turn_on" };
+                                    h_control = Some((
+                                        cfg,
+                                        "humidifier".into(),
+                                        svc.into(),
+                                        serde_json::json!({ "entity_id": eid }),
+                                    ));
+                                }
+                                ha::Action::HumTargetDec(_) | ha::Action::HumTargetInc(_) => {
+                                    if let Some(cur) = hum.target_rh {
+                                        let step = if matches!(act, ha::Action::HumTargetInc(_)) {
+                                            5
+                                        } else {
+                                            -5
+                                        };
+                                        let min = hum.min_humidity.unwrap_or(30);
+                                        let max = hum.max_humidity.unwrap_or(80);
+                                        let next = (cur + step).clamp(min, max);
+                                        if next != cur {
+                                            h_control = Some((
+                                                cfg,
+                                                "humidifier".into(),
+                                                "set_humidity".into(),
+                                                serde_json::json!({
+                                                    "entity_id": eid,
+                                                    "humidity": next
+                                                }),
+                                            ));
+                                        }
+                                    }
+                                }
+                                ha::Action::HumMode(_, i) => {
+                                    if let Some(mode) = ha::HumMode::ALL.get(i) {
+                                        if hum.mode != Some(*mode) {
+                                            let value = ha_api::humidifier_mode_value(hum, *mode);
+                                            h_control = Some((
+                                                cfg,
+                                                "humidifier".into(),
+                                                "set_mode".into(),
+                                                serde_json::json!({
+                                                    "entity_id": eid,
+                                                    "mode": value
+                                                }),
+                                            ));
+                                        }
+                                    }
+                                }
+                                ha::Action::HumSelfClean(_) => {
+                                    let cleaning = hum.self_clean.as_deref().is_some_and(|v| {
+                                        v.to_ascii_lowercase().contains("progress")
+                                    });
+                                    let target = if cleaning {
+                                        hum.self_clean_stop_entity.clone()
+                                    } else {
+                                        hum.self_clean_start_entity.clone()
+                                    };
+                                    if let Some(entity) = target {
+                                        h_control = Some((
+                                            cfg,
+                                            "button".into(),
+                                            "press".into(),
+                                            serde_json::json!({ "entity_id": entity }),
+                                        ));
+                                    } else {
+                                        eprintln!("[ha] 未找到可用的自清洁按钮实体");
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                control = h_control;
+                bound
+            }
+            ha::Action::AcPower(idx)
+            | ha::Action::AcTempDec(idx)
+            | ha::Action::AcTempInc(idx)
+            | ha::Action::AcMode(idx, _)
+            | ha::Action::AcFanStep(idx, _)
+            | ha::Action::AcFanAuto(idx) => {
+                let mut a_control = None;
+                let mut bound = false;
+                if let Some(tile) = s.ha.layout.tiles.get(idx) {
+                    if let Some(eid) = tile.entity_id.as_deref() {
+                        bound = true;
+                        if let Some(ha::DeviceState::Ac(ac)) = s.ha.states.get(&tile.id) {
+                            let cfg = s.ha_cfg.clone();
+                            match act {
+                                ha::Action::AcPower(_) => {
+                                    let svc = if ac.on { "turn_off" } else { "turn_on" };
+                                    a_control = Some((
+                                        cfg,
+                                        "climate".into(),
+                                        svc.into(),
+                                        serde_json::json!({ "entity_id": eid }),
+                                    ));
+                                }
+                                ha::Action::AcTempDec(_) | ha::Action::AcTempInc(_) => {
+                                    if ac.on
+                                        && ac.mode != Some(ha::AcMode::Fan)
+                                        && ac.target.is_some()
+                                    {
+                                        let cur = ac.target.unwrap_or(26.0);
+                                        let step = ac.temp_step.unwrap_or(1.0).max(0.1);
+                                        let min = ac.min_temp.unwrap_or(16.0);
+                                        let max = ac.max_temp.unwrap_or(30.0);
+                                        let dir = if matches!(act, ha::Action::AcTempInc(_)) {
+                                            1.0
+                                        } else {
+                                            -1.0
+                                        };
+                                        let raw = (cur + dir * step).clamp(min, max);
+                                        let k = ((raw - min) / step).round();
+                                        let next = ((min + k * step).clamp(min, max) * 10.0)
+                                            .round()
+                                            / 10.0;
+                                        if (next - cur).abs() > 1e-6 {
+                                            a_control = Some((
+                                                cfg,
+                                                "climate".into(),
+                                                "set_temperature".into(),
+                                                serde_json::json!({
+                                                    "entity_id": eid,
+                                                    "temperature": next
+                                                }),
+                                            ));
+                                        }
+                                    }
+                                }
+                                ha::Action::AcMode(_, i) => {
+                                    if let Some(mode) = ha::AcMode::ALL.get(i) {
+                                        if ac.mode != Some(*mode) {
+                                            let value = ha_api::ac_mode_value(*mode);
+                                            a_control = Some((
+                                                cfg,
+                                                "climate".into(),
+                                                "set_hvac_mode".into(),
+                                                serde_json::json!({
+                                                    "entity_id": eid,
+                                                    "hvac_mode": value
+                                                }),
+                                            ));
+                                        }
+                                    }
+                                }
+                                ha::Action::AcFanStep(_, delta) => {
+                                    let next = match ac.fan {
+                                        Some(f) => Some(f.step(delta)),
+                                        None => Some(if delta >= 0 {
+                                            ha::FanSpeed::Level(1)
+                                        } else {
+                                            ha::FanSpeed::Level(7)
+                                        }),
+                                    };
+                                    if let Some(next) = next {
+                                        if ac.fan != Some(next) {
+                                            let value = ha_api::ac_fan_value(ac, next);
+                                            a_control = Some((
+                                                cfg,
+                                                "climate".into(),
+                                                "set_fan_mode".into(),
+                                                serde_json::json!({
+                                                    "entity_id": eid,
+                                                    "fan_mode": value
+                                                }),
+                                            ));
+                                        }
+                                    }
+                                }
+                                ha::Action::AcFanAuto(_) if ac.fan != Some(ha::FanSpeed::Auto) => {
+                                    let value = ha_api::ac_fan_value(ac, ha::FanSpeed::Auto);
+                                    a_control = Some((
+                                        cfg,
+                                        "climate".into(),
+                                        "set_fan_mode".into(),
+                                        serde_json::json!({
+                                            "entity_id": eid,
+                                            "fan_mode": value
+                                        }),
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                control = a_control;
+                bound
+            }
+            ha::Action::SocketToggle(idx) => {
+                let mut s_control = None;
+                let mut bound = false;
+                if let Some(tile) = s.ha.layout.tiles.get(idx) {
+                    if let Some(eid) = tile.entity_id.as_deref() {
+                        bound = true;
+                        if let Some(ha::DeviceState::Socket(sock)) = s.ha.states.get(&tile.id) {
+                            if !sock.locked {
+                                let svc = if sock.on { "turn_off" } else { "turn_on" };
+                                s_control = Some((
+                                    s.ha_cfg.clone(),
+                                    "switch".into(),
+                                    svc.into(),
+                                    serde_json::json!({ "entity_id": eid }),
+                                ));
+                            }
+                        }
+                    }
+                }
+                control = s_control;
+                bound
+            }
+            _ => false,
+        };
+        if !handled {
+            s.ha.apply(act);
+            flash = s.ha.scene_flash;
+        }
+    }
+    if let Some((cfg, domain, service, data)) = control {
+        if let Some(tx) = st.borrow().ha_tx.clone() {
+            std::thread::spawn(move || {
+                let res = ha_api::call_service(&cfg, &domain, &service, data);
+                let _ = tx.send(Msg::HaActionDone(res));
+            });
+        }
+    }
     queue_ha_redraw(area, w, h, g);
     if let ha::Action::Scene(idx) = act {
         if let Some((i, start)) = flash {
@@ -1592,11 +1903,8 @@ fn main() {
         });
     }
     window.connect_destroy(|_| {
-        if std::env::var_os("INVOCATION_ID").is_some() {
-            let _ = std::process::Command::new("systemctl")
-                .args(["--user", "stop", "life-panel"])
-                .spawn();
-        }
+        // 仅退出当前进程；systemd 托管的 Restart=always 会在异常/意外销毁后自动拉起。
+        // 真正的「退出面板」由托盘 TrayCmd::Quit 显式 stop 服务。
         gtk::main_quit();
     });
 
@@ -1613,6 +1921,7 @@ fn main() {
     // 数据通道要早于设置浮层建立（保存回调需要发送 Msg::Config）
     #[allow(deprecated)] // glib 的 async-channel 迁移会引入额外依赖，这里保持同步 channel
     let (tx, rx) = glib::MainContext::channel::<Msg>(glib::Priority::default());
+    st.borrow_mut().ha_tx = Some(tx.clone());
 
     window.add(&area);
 
@@ -1955,28 +2264,64 @@ fn main() {
             glib::ControlFlow::Continue
         });
     }
-    // 智能家居：Home Assistant 只读轮询（未配置或未绑定时不请求）
+    // 智能家居：WebSocket 订阅 state_changed 实时更新；REST 仅启动快照与低频兜底
     let ha_busy = Arc::new(AtomicBool::new(false));
     let ha_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let ha_ws_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
     {
         let tx1 = tx.clone();
-        let b1 = ha_busy.clone();
-        let g1 = ha_gen.clone();
         let st1 = st.clone();
+        let wsgen1 = ha_ws_gen.clone();
         glib::timeout_add_local_once(Duration::from_secs(1), move || {
             let cfg = st1.borrow().ha_cfg.clone();
             if ha_api::configured(&cfg) {
-                request_ha_states(&tx1, &b1, &g1, cfg, false);
+                // 启动快照：REST 状态 + 设备注册表（迁移旧布局）+ 开启 WebSocket 订阅
+                let tx_snap = tx1.clone();
+                let cfg_snap = cfg.clone();
+                std::thread::spawn(move || {
+                    let res = ha_api::fetch_snapshot(&cfg_snap);
+                    let _ = tx_snap.send(Msg::HaBootSnapshot(res));
+                });
+                spawn_ha_ws(tx1, wsgen1, cfg);
             }
         });
         let tx2 = tx.clone();
         let b2 = ha_busy.clone();
         let g2 = ha_gen.clone();
         let st2 = st.clone();
-        glib::timeout_add_seconds_local(2, move || {
+        glib::timeout_add_seconds_local(30, move || {
             let cfg = st2.borrow().ha_cfg.clone();
             if ha_api::configured(&cfg) {
                 request_ha_states(&tx2, &b2, &g2, cfg, false);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+    // 插座用电量统计：启动后拉一次，之后每 60 秒刷新
+    let socket_stats_busy = Arc::new(AtomicBool::new(false));
+    {
+        let tx1 = tx.clone();
+        let st1 = st.clone();
+        let b1 = socket_stats_busy.clone();
+        glib::timeout_add_local_once(Duration::from_secs(4), move || {
+            let s = st1.borrow();
+            let cfg = s.ha_cfg.clone();
+            let targets = socket_stats_targets(&s);
+            drop(s);
+            if ha_api::configured(&cfg) {
+                request_socket_stats(&tx1, &b1, cfg, targets);
+            }
+        });
+        let tx2 = tx.clone();
+        let st2 = st.clone();
+        let b2 = socket_stats_busy.clone();
+        glib::timeout_add_seconds_local(60, move || {
+            let s = st2.borrow();
+            let cfg = s.ha_cfg.clone();
+            let targets = socket_stats_targets(&s);
+            drop(s);
+            if ha_api::configured(&cfg) {
+                request_socket_stats(&tx2, &b2, cfg, targets);
             }
             glib::ControlFlow::Continue
         });
@@ -2027,6 +2372,7 @@ fn main() {
         let genw4 = weather_gen.clone();
         let habusy4 = ha_busy.clone();
         let hagen4 = ha_gen.clone();
+        let wsgen4 = ha_ws_gen.clone();
         rx.attach(None, move |msg| {
             let mut s = st.borrow_mut();
             let mut want_settings = false;
@@ -2111,23 +2457,92 @@ fn main() {
                         s.ha_cfg = cfg.clone();
                         s.ha_last_err = None;
                         if was_enabled && !enabled {
-                            // 关闭 HA 接入：停止轮询并回到本地模拟状态
+                            // 关闭 HA 接入：停止轮询/订阅并回到本地模拟状态
                             let layout = s.ha.layout.clone();
                             s.ha = ha::Demo::with_layout(layout);
                             s.ha_entities.clear();
                             hagen4.fetch_add(1, Ordering::SeqCst);
                             habusy4.store(false, Ordering::SeqCst);
+                            wsgen4.fetch_add(1, Ordering::SeqCst);
                         } else if enabled {
-                            request_ha_states(&tx4, &habusy4, &hagen4, cfg, true);
+                            request_ha_states(&tx4, &habusy4, &hagen4, cfg.clone(), true);
+                            spawn_ha_ws(tx4.clone(), wsgen4.clone(), cfg);
                         }
                     } else if enabled {
                         // 布局/绑定变化：先用缓存实体刷新展示，并立即再拉一次最新状态
-                        let entities = s.ha_entities.clone();
-                        ha_api::apply_to_demo(&mut s.ha, &entities);
+                        let cached = s.ha_entities.clone();
+                        ha_api::apply_map_to_demo(&mut s.ha, &cached);
                         request_ha_states(&tx4, &habusy4, &hagen4, cfg.clone(), true);
                     }
                     sync_indoor_from_ha(&mut s);
                 }
+                Msg::HaActionDone(res) => match res {
+                    Ok(()) => {
+                        request_ha_states(&tx4, &habusy4, &hagen4, s.ha_cfg.clone(), true);
+                    }
+                    Err(e) => eprintln!("[ha] 控制操作失败：{e}"),
+                },
+                Msg::HaEntityUpdate(entity) => {
+                    if ha_api::configured(&s.ha_cfg) {
+                        s.ha_entities.insert(entity.entity_id.clone(), entity);
+                        let cached = s.ha_entities.clone();
+                        ha_api::apply_map_to_demo(&mut s.ha, &cached);
+                        sync_indoor_from_ha(&mut s);
+                    }
+                }
+                Msg::HaWsConnected => {
+                    if ha_api::configured(&s.ha_cfg) {
+                        // 订阅成功/重连后做一次全量刷新，补齐断线期间漏掉的事件
+                        request_ha_states(&tx4, &habusy4, &hagen4, s.ha_cfg.clone(), true);
+                    }
+                }
+                Msg::HaSocketStats(list) => {
+                    for (tile_id, res) in list {
+                        match res {
+                            Ok(stats) => {
+                                if let Some(ha::DeviceState::Socket(sock)) =
+                                    s.ha.states.get_mut(&tile_id)
+                                {
+                                    sock.today_kwh = Some(stats.today_kwh);
+                                    sock.month_kwh = Some(stats.month_kwh);
+                                    sock.week_kwh = stats.week_kwh.clone();
+                                    sock.week_labels = stats.week_labels.clone();
+                                }
+                            }
+                            Err(e) => eprintln!("[ha] 插座用电统计失败：{e}"),
+                        }
+                    }
+                }
+                Msg::HaBootSnapshot(res) => match res {
+                    Ok((entities, devices)) if ha_api::configured(&s.ha_cfg) => {
+                        let mut layout = s.ha.layout.clone();
+                        if ha_api::migrate_layout(&mut layout, &devices) {
+                            if let Err(e) = layout.save() {
+                                eprintln!("[ha] 迁移布局保存失败：{e}");
+                            }
+                            s.ha.set_layout(layout);
+                            s.ha.detail_socket = None;
+                            s.ha.detail_timer = None;
+                            s.ha.pointer = None;
+                            s.ha.slide = None;
+                        }
+                        s.ha_entities = entities
+                            .into_iter()
+                            .map(|e| (e.entity_id.clone(), e))
+                            .collect();
+                        let cached = s.ha_entities.clone();
+                        ha_api::apply_map_to_demo(&mut s.ha, &cached);
+                        sync_indoor_from_ha(&mut s);
+                    }
+                    Err(e)
+                        if ha_api::configured(&s.ha_cfg)
+                            && s.ha_last_err.as_deref() != Some(e.as_str()) =>
+                    {
+                        eprintln!("[ha] 启动设备快照失败：{e}");
+                        s.ha_last_err = Some(e);
+                    }
+                    _ => {}
+                },
                 Msg::HaStates(res) => match res {
                     Ok(entities) if !ha_api::configured(&s.ha_cfg) => {
                         // 已关闭 HA 接入：丢弃迟到的轮询结果
@@ -2138,9 +2553,12 @@ fn main() {
                             eprintln!("[ha] 只读轮询恢复");
                         }
                         s.ha_last_err = None;
-                        s.ha_entities = entities;
+                        s.ha_entities = entities
+                            .into_iter()
+                            .map(|e| (e.entity_id.clone(), e))
+                            .collect();
                         let cached = s.ha_entities.clone();
-                        ha_api::apply_to_demo(&mut s.ha, &cached);
+                        ha_api::apply_map_to_demo(&mut s.ha, &cached);
                         sync_indoor_from_ha(&mut s);
                     }
                     Err(e) => {

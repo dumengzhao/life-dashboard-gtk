@@ -18,7 +18,7 @@ Linux 桌面常驻信息面板：时钟、农历节气节日、月历、天气�
 | 左栏 40% | 实时时钟（服务器校时）、今日信息（公历/农历/干支/生肖）、含农历与节日的月历（今日红框、周末节假日蓝字、点击选中 30 s；在日历区用鼠标或触摸按住左右拖动可跟手翻月，松手拖过 1/4 宽才切换，未过阈值或拖回原点时缓动回弹；翻到其他月份后 60 秒无操作自动回到当前月） |
 | 右栏 60% | 天气卡片（顶部日出/日落/气压/风力、当前城市、实时温度与体感、湿度、描述/图标、最低/最高与更新时间、室内温湿度 `23.6°/48%`（来自智能家居配置选中的温湿度计，无选中/离线显示 `--`））、12 小时温度走势（节点天气图标 + 顶部温度/底部小时天气；连续相同天气只显示首列，底部天气字号加大）、7 日预报（最高/最低温双折线分轨 + 节点日/夜天气图标）、十二生肖高亮 |
 | 全局 | 16:9 内容区自适应（水平居中、垂直靠顶，屏幕更高时剩余空间留在下方）+ 圆角外边框；当前默认强制赛博朋克主题（霓虹青/洋红、透视网格、扫描线、3D 霓虹时钟），暂未接入主题设置（`--classic` 可切回经典样式对照） |
-| 底部智能家居区（布局预览） | 无工具条标题行，4:3 等高于 16:9 的屏幕底部剩余空间：空调/加湿器长卡片直接调开关、温度/湿度、模式、风速；插座小方块点开后进入详细控制面板；另有温湿度传感器、场景按钮、电视、音箱、摄像机。设备超过一屏时左右拖动分页（当前为 Home Assistant 只读版本：设备列表来自 HA 设备注册表、按设备主控实体建卡、约每 2 秒轮询状态刷新；16:9 屏自动隐藏）；托盘「智能家居设置…」可拖动摆放、切换页面、勾选显示、选择右上角温湿度计并配置 HA 只读连接 |
+| 底部智能家居区 | 无工具条标题行，4:3 等高于 16:9 的屏幕底部剩余空间：空调卡片支持开关/目标温度/模式/风速（自动 + 1-7 档条）控制；加湿器支持开关/模式/目标湿度/自清洁控制，并显示滤芯、缺水、自清洁状态；插座卡片显示实时功率、今日/近一月用电、设备温度与一周用电柱状图，支持主开关控制与物理锁禁用；另有温湿度计（温度/湿度/电池电量）、场景、电视、音箱、摄像机。设备列表来自 HA 设备注册表、按设备主控实体建卡，状态通过 WebSocket state_changed 实时订阅（16:9 屏自动隐藏）；托盘「智能家居设置…」可拖动摆放、切换页面、勾选显示、选择右上角温湿度计并配置 HA 连接与实体 |
 | 托盘 | 显示面板 / 全屏切换 / 启动时全屏 / 主题三选一 / 立即刷新 / 检查更新 / 智能家居设置 / 设置 / 退出 |
 | 天气特效 | 当前天气为雨/雪时，全屏叠加雨丝或雪花（3xx=雨、4xx=雪、404 等=雨夹雪），随天气自动开关 |
 | 自动更新 | 启动 30 秒后与每 30 分钟自动检查 GitHub Releases；发现新版自动下载、自检、原子替换并重启，无需操作（AppImage 替换自身；deb 更新写到 `~/.local/bin/life-panel`，启动器优先使用）；托盘仍可手动检查/更新 |
@@ -69,6 +69,8 @@ cp life-panel.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now life-panel
 
+> 若桌面会话未启动 graphical-session.target（例如 fnOS），systemd 自启不会触发；可 systemctl --user disable life-panel 后改用 XDG 自启动：~/.config/autostart/life-panel.desktop 中 Exec=/usr/bin/life-panel。
+
 systemctl --user status life-panel      # 状态
 systemctl --user restart life-panel     # 改完代码后重启
 systemctl --user stop life-panel        # 停止
@@ -90,15 +92,15 @@ journalctl --user -u life-panel -f      # 看日志
 | `~/.config/life-panel/network.conf` | 数据源配置（见下节），权限 600 |
 | `~/.config/life-panel/background.jpg` | 可选：覆盖内置亮色背景图（默认已打包背景图） |
 | `~/.config/life-panel/ha_layout.json` | 智能家居设备布局（页码/栅格位置/显示开关/右上角温湿度计/HA 实体绑定），由「智能家居设置」窗口保存 |
-| `~/.config/life-panel/ha_api.conf` | Home Assistant 只读连接配置（地址与长期访问令牌），权限 600；留空即关闭 |
+| `~/.config/life-panel/ha_api.conf` | Home Assistant 连接配置（地址与长期访问令牌），权限 600；留空即关闭 |
 
 ### 数据源配置
 
 天气直连和风天气 API（JWT Ed25519 身份认证，v7 实时/7日/24小时接口）；地址与凭据**不在源码和二进制里**，只存在于本机配置；留空则关闭天气（界面显示 `--°`）。右上角室内温湿度由智能家居设置里选中的温湿度计提供，无选中/离线显示 `--`，不再回退 MQTT。
 
-### Home Assistant 只读接入
+### Home Assistant 接入
 
-在「智能家居设置」窗口填写 HA 地址与长期访问令牌，点击「测试连接并拉取实体」；设置窗通过 WebSocket 查询 `config/device_registry/list` 与 `config/entity_registry/list` 获取设备列表并按设备聚合，每台设备只取一个主控实体（如空调优先于其温湿度附属传感器）生成一张卡片；左侧勾选加入/显示，点「移除」删除卡片。面板实时状态由后台只读轮询 `GET /api/states`（约每 2 秒一次，未配置时不请求）更新；已绑定 HA 实体的卡片点击不触发控制（只读版本），**不会发送任何控制指令**。地址或令牌留空即关闭并回到空布局。
+在「智能家居设置」窗口填写 HA 地址与长期访问令牌，点击「测试连接并拉取实体」；设置窗通过 WebSocket 查询 `config/device_registry/list` 与 `config/entity_registry/list` 获取设备列表并按设备聚合，每台设备只取一个主控实体（如空调优先于其温湿度附属传感器）生成一张卡片；左侧勾选加入/显示，点「移除」删除卡片。面板状态通过 WebSocket 订阅 `state_changed` 事件实时更新（连接/重连时及每 30 秒用 `GET /api/states` 做一次全量兜底，未配置时不连接）；加湿器卡片已接入控制：开关调用 `humidifier.turn_on/turn_off`、模式调用 `humidifier.set_mode`、目标湿度调用 `humidifier.set_humidity`、自清洁调用 `button.press`；空调卡片接入 `climate.turn_on/turn_off`、`set_temperature`、`set_hvac_mode`、`set_fan_mode`（自动/1-7 档）；插座卡片主开关接入 `switch.turn_on/turn_off`，检测到物理控制锁时显示锁图标并禁用点击；其余设备卡片点击仍只读。地址或令牌留空即关闭并回到空布局。
 
 ```ini
 # ~/.config/life-panel/network.conf   chmod 600

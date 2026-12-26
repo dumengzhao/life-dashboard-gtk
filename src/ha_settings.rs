@@ -1349,6 +1349,10 @@ impl HaSettingsUi {
                                 let (total, auto_added) = {
                                     let mut s = state.borrow_mut();
                                     let mut auto_added = 0usize;
+                                    // 旧布局若把设备附属开关/传感器当成主控，自动迁移到主控实体并补齐补充实体
+                                    if ha_api::migrate_layout(&mut s.layout, &device_list) {
+                                        s.preview = s.layout.clone();
+                                    }
                                     let all_unbound = !s.layout.tiles.is_empty()
                                         && s.layout.tiles.iter().all(|t| t.entity_id.is_none());
                                     if all_unbound {

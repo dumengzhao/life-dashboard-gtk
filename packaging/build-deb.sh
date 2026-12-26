@@ -69,7 +69,7 @@ Recommends: fonts-noto-cjk
 Homepage: https://github.com/dumengzhao/life-dashboard-gtk
 Description: GTK3 原生桌面信息面板
  时钟、农历节气节日、月历、天气、7 日预报、12 小时走势、室内温湿度与十二生肖。
- 天气与 MQTT 数据源通过 ~/.config/life-panel/network.conf 配置。
+  天气数据源通过 ~/.config/life-panel/network.conf 配置，Home Assistant 通过 ha_api.conf 配置。
 EOF
 
 dpkg-deb --root-owner-group --build "$ROOT" "$OUT"

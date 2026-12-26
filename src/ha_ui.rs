@@ -212,19 +212,61 @@ fn draw_power_pill(
     } else {
         pal.text
     };
-    draw_in_box(
-        cr,
-        if on { "开" } else { "关" },
-        r.center_x(),
-        r.y,
-        r.h,
-        1.0 * u,
-        ink,
-        if on { 0.95 } else { 0.62 },
-        pango::Weight::Semibold,
-        UI_FONT,
-        0.5,
+    // 电源图标（圆弧 + 竖线），不使用“开/关”文字
+    let s = (r.h * 0.58).min(r.w * 0.55).max(0.5 * u);
+    let cx = r.center_x();
+    let cy = r.center_y() + s * 0.03;
+    let rad = s * 0.36;
+    let alpha = if on { 0.95 } else { 0.62 };
+    set(cr, ink, alpha);
+    cr.set_line_width((s * 0.13).max(1.2));
+    cr.set_line_cap(cairo::LineCap::Round);
+    let gap = 0.58;
+    let start = -std::f64::consts::FRAC_PI_2 + gap;
+    let end = -std::f64::consts::FRAC_PI_2 - gap + std::f64::consts::TAU;
+    cr.arc(cx, cy + rad * 0.08, rad, start, end);
+    cr.stroke().ok();
+    cr.move_to(cx, cy - rad * 1.42);
+    cr.line_to(cx, cy - rad * 0.02);
+    cr.stroke().ok();
+}
+
+fn draw_lock_pill(cr: &cairo::Context, r: Rect, accent: (f64, f64, f64), pal: &Palette, u: f64) {
+    let rad = r.h * 0.5;
+    round_rect(cr, r.x, r.y, r.w, r.h, rad);
+    set(cr, accent, 0.12);
+    cr.fill_preserve().ok();
+    set(cr, accent, 0.55);
+    cr.set_line_width(0.09 * u);
+    cr.stroke().ok();
+    let s = (r.h * 0.62).min(r.w * 0.55).max(0.5 * u);
+    let cx = r.center_x();
+    let cy = r.center_y();
+    let bw = s * 0.64;
+    let bh = s * 0.48;
+    let body_x = cx - bw / 2.0;
+    let body_y = cy - bh * 0.10;
+    // 锁梁：上半圆弧
+    let shackle_r = s * 0.21;
+    cr.arc(
+        cx,
+        body_y,
+        shackle_r,
+        std::f64::consts::PI,
+        std::f64::consts::TAU,
     );
+    set(cr, accent, 0.95);
+    cr.set_line_width((s * 0.13).max(1.2));
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.stroke().ok();
+    // 锁体
+    round_rect(cr, body_x, body_y, bw, bh, s * 0.09);
+    set(cr, accent, 0.95);
+    cr.fill().ok();
+    // 锁孔
+    cr.arc(cx, body_y + bh * 0.45, s * 0.06, 0.0, std::f64::consts::TAU);
+    set(cr, if pal.cyber { DARK_INK } else { WHITE }, 0.95);
+    cr.fill().ok();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -308,12 +350,15 @@ struct AcCtl {
     minus: Rect,
     plus: Rect,
     modes: [Rect; 4],
-    fans: [Rect; 4],
+    fan_minus: Rect,
+    fan_bar: Rect,
+    fan_plus: Rect,
+    fan_auto: Rect,
     label_y: f64,
+    fan_label_y: f64,
     value_row: Rect,
     room_y: f64,
     mode_label_x: f64,
-    fan_x: f64,
 }
 fn ac_ctl(r: Rect, u: f64) -> AcCtl {
     let pad = 0.8 * u;
@@ -351,77 +396,77 @@ fn ac_ctl(r: Rect, u: f64) -> AcCtl {
     };
     let room_y = row_y + row_h + 0.60 * u;
     let mode_x = tx + tw + 0.8 * u;
-    let mode_w = 12.4 * u;
-    let btn_gap = 0.60 * u;
-    let mode_bw = (mode_w - btn_gap) / 2.0;
-    let mode_bh = 4.35 * u;
-    let modes = [
-        Rect {
-            x: mode_x,
-            y: row_y,
-            w: mode_bw,
-            h: mode_bh,
-        },
-        Rect {
-            x: mode_x + mode_bw + btn_gap,
-            y: row_y,
-            w: mode_bw,
-            h: mode_bh,
-        },
-        Rect {
-            x: mode_x,
-            y: row_y + mode_bh + btn_gap,
-            w: mode_bw,
-            h: mode_bh,
-        },
-        Rect {
-            x: mode_x + mode_bw + btn_gap,
-            y: row_y + mode_bh + btn_gap,
-            w: mode_bw,
-            h: mode_bh,
-        },
-    ];
-    let fan_x = mode_x + mode_w + 0.7 * u;
-    let fan_w = (r.x + r.w - pad) - fan_x;
-    let fan_bw = (fan_w - btn_gap) / 2.0;
-    let fans = [
-        Rect {
-            x: fan_x,
-            y: row_y,
-            w: fan_bw,
-            h: mode_bh,
-        },
-        Rect {
-            x: fan_x + fan_bw + btn_gap,
-            y: row_y,
-            w: fan_bw,
-            h: mode_bh,
-        },
-        Rect {
-            x: fan_x,
-            y: row_y + mode_bh + btn_gap,
-            w: fan_bw,
-            h: mode_bh,
-        },
-        Rect {
-            x: fan_x + fan_bw + btn_gap,
-            y: row_y + mode_bh + btn_gap,
-            w: fan_bw,
-            h: mode_bh,
-        },
-    ];
+    let right_w = (r.x + r.w - pad) - mode_x;
+    let btn_gap = 0.55 * u;
+    let mode_h = 4.0 * u;
+    let mode_bw = (right_w - 3.0 * btn_gap) / 4.0;
+    let modes = std::array::from_fn(|i| Rect {
+        x: mode_x + i as f64 * (mode_bw + btn_gap),
+        y: row_y,
+        w: mode_bw,
+        h: mode_h,
+    });
+    let fan_label_y = row_y + mode_h + 0.12 * u;
+    let fan_row_y = fan_label_y + 0.95 * u;
+    let fan_row_h = 4.0 * u;
+    // 减号、长条、加号、A 四个控件保持同一高度
+    let ctl_h = 2.6 * u;
+    let ctl_y = fan_row_y + (fan_row_h - ctl_h) / 2.0;
+    let step_w = 2.6 * u;
+    let auto_w = 2.6 * u;
+    let fan_gap = 0.55 * u;
+    let fan_minus = Rect {
+        x: mode_x,
+        y: ctl_y,
+        w: step_w,
+        h: ctl_h,
+    };
+    let fan_auto = Rect {
+        x: mode_x + right_w - auto_w,
+        y: ctl_y,
+        w: auto_w,
+        h: ctl_h,
+    };
+    let fan_plus = Rect {
+        x: fan_auto.x - fan_gap - step_w,
+        y: ctl_y,
+        w: step_w,
+        h: ctl_h,
+    };
+    let fan_bar = Rect {
+        x: fan_minus.x + fan_minus.w + fan_gap,
+        y: ctl_y,
+        w: (fan_plus.x - fan_gap) - (fan_minus.x + fan_minus.w + fan_gap),
+        h: ctl_h,
+    };
     AcCtl {
         power,
         minus,
         plus,
         modes,
-        fans,
+        fan_minus,
+        fan_bar,
+        fan_plus,
+        fan_auto,
         label_y,
+        fan_label_y,
         value_row,
         room_y,
         mode_label_x: mode_x,
-        fan_x,
     }
+}
+
+fn fmt_temp(t: f64) -> String {
+    if (t.fract()).abs() < 0.05 {
+        format!("{:.0}°", t)
+    } else {
+        format!("{:.1}°", t)
+    }
+}
+
+fn fmt_time(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    format!("{:02}:{:02}", s / 60, s % 60)
 }
 
 fn draw_ac(cr: &cairo::Context, r: Rect, ac: &ha::Ac, name: &str, pal: &Palette, u: f64) {
@@ -458,24 +503,40 @@ fn draw_ac(cr: &cairo::Context, r: Rect, ac: &ha::Ac, name: &str, pal: &Palette,
         UI_FONT,
         0.0,
     );
-    draw_step_btn(cr, ctl.minus, "-", accent, pal, u, dim);
-    draw_step_btn(cr, ctl.plus, "+", accent, pal, u, dim);
+    // 关机或送风模式下该机型不允许设置温度
+    let temp_enabled = ac.on && ac.mode != Some(AcMode::Fan);
+    let temp_dim = if temp_enabled { 1.0 } else { 0.38 };
+    draw_step_btn(cr, ctl.minus, "-", accent, pal, u, temp_dim);
+    draw_step_btn(cr, ctl.plus, "+", accent, pal, u, temp_dim);
+    let target_text = ac.target.map(fmt_temp).unwrap_or_else(|| "--°".into());
+    let target_size = fit_size(
+        cr,
+        &target_text,
+        3.0 * u,
+        (ctl.value_row.w - 0.25 * u).max(1.0 * u),
+        pango::Weight::Semibold,
+        MONO_FONT,
+    );
     draw_in_box(
         cr,
-        &format!("{}°", ac.target),
+        &target_text,
         ctl.value_row.center_x(),
         ctl.value_row.y,
         ctl.value_row.h,
-        3.0 * u,
-        if ac.on { accent } else { pal.text },
-        if ac.on { 1.0 } else { 0.55 },
+        target_size,
+        if temp_enabled { accent } else { pal.text },
+        if temp_enabled { 1.0 } else { 0.55 },
         pango::Weight::Semibold,
         MONO_FONT,
         0.5,
     );
+    let room_text = match ac.room_c {
+        Some(t) => format!("室温 {:.1}°C", t),
+        None => "室温 --".into(),
+    };
     draw_in_box(
         cr,
-        &format!("室温 {:.1}°C", ac.room_c),
+        &room_text,
         r.x + pad + 5.5 * u,
         ctl.room_y,
         1.15 * u,
@@ -505,50 +566,79 @@ fn draw_ac(cr: &cairo::Context, r: Rect, ac: &ha::Ac, name: &str, pal: &Palette,
             cr,
             ctl.modes[i],
             mode.label(),
-            ac.mode == *mode,
+            ac.mode == Some(*mode),
             accent,
             pal,
             u,
             dim,
         );
     }
-    // 风速
+    // 第二排：风速调节与等级长条
     draw_in_box(
         cr,
         "风速",
-        ctl.fan_x,
-        ctl.label_y,
-        1.2 * u,
-        0.88 * u,
+        ctl.mode_label_x,
+        ctl.fan_label_y,
+        0.95 * u,
+        0.78 * u,
         pal.text,
         0.55,
         pango::Weight::Normal,
         UI_FONT,
         0.0,
     );
-    for (i, fan) in FanSpeed::ALL.iter().enumerate() {
-        draw_pill_btn(
-            cr,
-            ctl.fans[i],
-            fan.label(),
-            ac.fan == *fan,
-            accent,
-            pal,
-            u,
-            dim,
-        );
+    draw_step_btn(cr, ctl.fan_minus, "-", accent, pal, u, dim);
+    draw_step_btn(cr, ctl.fan_plus, "+", accent, pal, u, dim);
+    let b = ctl.fan_bar;
+    let radius = b.h * 0.5;
+    round_rect(cr, b.x, b.y, b.w, b.h, radius);
+    set(cr, WHITE, 0.055);
+    cr.fill_preserve().ok();
+    set(cr, WHITE, 0.14);
+    cr.set_line_width(0.08 * u);
+    cr.stroke().ok();
+    // 7 档刻度
+    set(cr, WHITE, 0.10);
+    cr.set_line_width(0.05 * u);
+    for i in 1..7 {
+        let x = b.x + b.w * i as f64 / 7.0;
+        cr.move_to(x, b.y + 0.35 * u);
+        cr.line_to(x, b.y + b.h - 0.35 * u);
     }
+    cr.stroke().ok();
+    let (frac, fill_alpha) = match ac.fan {
+        Some(FanSpeed::Level(n)) => ((n.clamp(1, 7) as f64) / 7.0, 0.85 * dim),
+        Some(FanSpeed::Auto) => (1.0, 0.22 * dim),
+        None => (0.0, 0.0),
+    };
+    if frac > 0.0 {
+        let fw = (b.w * frac).max(b.h.min(b.w));
+        round_rect(cr, b.x, b.y, fw, b.h, radius);
+        set(cr, accent, fill_alpha);
+        cr.fill().ok();
+    }
+    draw_pill_btn(
+        cr,
+        ctl.fan_auto,
+        "A",
+        ac.fan == Some(FanSpeed::Auto),
+        accent,
+        pal,
+        u,
+        dim,
+    );
 }
 
 struct HumCtl {
     power: Rect,
     minus: Rect,
     plus: Rect,
-    modes: [Rect; 3],
+    modes: [Rect; 4],
     label_y: f64,
     value_row: Rect,
     room_y: f64,
     right_x: f64,
+    clean_btn: Rect,
     water_label_y: f64,
     water_bar: Rect,
 }
@@ -589,28 +679,20 @@ fn hum_ctl(r: Rect, u: f64) -> HumCtl {
     let room_y = row_y + row_h + 0.60 * u;
     let right_x = tx + tw + 0.8 * u;
     let right_w = (r.x + r.w - pad) - right_x;
-    let mb_gap = 0.60 * u;
-    let mb_w = (right_w - 2.0 * mb_gap) / 3.0;
-    let modes = [
-        Rect {
-            x: right_x,
-            y: row_y,
-            w: mb_w,
-            h: 4.35 * u,
-        },
-        Rect {
-            x: right_x + mb_w + mb_gap,
-            y: row_y,
-            w: mb_w,
-            h: 4.35 * u,
-        },
-        Rect {
-            x: right_x + 2.0 * (mb_w + mb_gap),
-            y: row_y,
-            w: mb_w,
-            h: 4.35 * u,
-        },
-    ];
+    let mb_gap = 0.45 * u;
+    let mb_w = (right_w - 3.0 * mb_gap) / 4.0;
+    let modes = std::array::from_fn(|i| Rect {
+        x: right_x + i as f64 * (mb_w + mb_gap),
+        y: row_y,
+        w: mb_w,
+        h: 4.35 * u,
+    });
+    let clean_btn = Rect {
+        x: right_x,
+        y: row_y + 4.80 * u,
+        w: right_w,
+        h: 1.65 * u,
+    };
     let water_label_y = row_y + 4.35 * u + 2.55 * u;
     let water_bar = Rect {
         x: right_x,
@@ -627,6 +709,7 @@ fn hum_ctl(r: Rect, u: f64) -> HumCtl {
         value_row,
         room_y,
         right_x,
+        clean_btn,
         water_label_y,
         water_bar,
     }
@@ -674,9 +757,13 @@ fn draw_humidifier(
     );
     draw_step_btn(cr, ctl.minus, "-", accent, pal, u, dim);
     draw_step_btn(cr, ctl.plus, "+", accent, pal, u, dim);
+    let target_text = hm
+        .target_rh
+        .map(|v| format!("{}%", v))
+        .unwrap_or_else(|| "--%".into());
     draw_in_box(
         cr,
-        &format!("{}%", hm.target_rh),
+        &target_text,
         ctl.value_row.center_x(),
         ctl.value_row.y,
         ctl.value_row.h,
@@ -687,9 +774,13 @@ fn draw_humidifier(
         MONO_FONT,
         0.5,
     );
+    let current_text = match hm.room_rh {
+        Some(v) => format!("当前 {}%", v),
+        None => "当前 --%".into(),
+    };
     draw_in_box(
         cr,
-        &format!("当前 {}%", hm.room_rh),
+        &current_text,
         r.x + pad + 5.5 * u,
         ctl.room_y,
         1.15 * u,
@@ -700,6 +791,30 @@ fn draw_humidifier(
         UI_FONT,
         0.5,
     );
+    // 缺水/故障提示
+    let alarm_text = if hm.water_shortage {
+        Some("缺水".to_string())
+    } else {
+        hm.fault
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != "正常")
+            .map(String::from)
+    };
+    if let Some(warn) = alarm_text {
+        draw_in_box(
+            cr,
+            &warn,
+            r.x + pad,
+            ctl.room_y + 2.75 * u,
+            1.15 * u,
+            0.95 * u,
+            (1.0, 0.35, 0.42),
+            0.95,
+            pango::Weight::Semibold,
+            UI_FONT,
+            0.0,
+        );
+    }
     draw_in_box(
         cr,
         "模式",
@@ -718,20 +833,69 @@ fn draw_humidifier(
             cr,
             ctl.modes[i],
             mode.label(),
-            hm.mode == *mode,
+            hm.mode == Some(*mode),
             accent,
             pal,
             u,
             dim,
         );
     }
-    let water_label = match hm.water_pct {
-        Some(v) => format!("水箱水位  {}%", v),
-        None => "水箱水位  --".to_string(),
+    let self_clean_text = match hm.self_clean.as_deref() {
+        None => "自清洁 --".to_string(),
+        Some(raw) => {
+            let lower = raw.to_ascii_lowercase();
+            match lower.as_str() {
+                "ready" => "自清洁 就绪".into(),
+                "in progress" | "in_progress" | "inprogress" => match hm.clean_left_min {
+                    Some(m) if m > 0 => format!("自清洁中 · 剩余 {} 分钟", m),
+                    Some(_) => "自清洁中".into(),
+                    None => "自清洁中 · 剩余 --".into(),
+                },
+                "finished" => "自清洁 已完成".into(),
+                _ => format!("自清洁 {}", raw),
+            }
+        }
+    };
+    let cleaning = hm
+        .self_clean
+        .as_deref()
+        .is_some_and(|s| s.to_ascii_lowercase().contains("progress"));
+    draw_in_box(
+        cr,
+        &self_clean_text,
+        r.x + pad,
+        ctl.room_y + 1.55 * u,
+        1.05 * u,
+        0.82 * u,
+        if cleaning { accent } else { pal.text },
+        if cleaning { 0.95 } else { 0.55 },
+        pango::Weight::Normal,
+        UI_FONT,
+        0.0,
+    );
+    if hm.self_clean_start_entity.is_some() || hm.self_clean_stop_entity.is_some() {
+        draw_pill_btn(
+            cr,
+            ctl.clean_btn,
+            if cleaning {
+                "停止自清洁"
+            } else {
+                "开始自清洁"
+            },
+            cleaning,
+            accent,
+            pal,
+            u,
+            dim,
+        );
+    }
+    let filter_label = match hm.filter_life_pct {
+        Some(v) => format!("滤芯剩余  {}%", v),
+        None => "滤芯剩余  --".to_string(),
     };
     draw_in_box(
         cr,
-        &water_label,
+        &filter_label,
         ctl.right_x,
         ctl.water_label_y,
         1.15 * u,
@@ -746,7 +910,7 @@ fn draw_humidifier(
     round_rect(cr, bar.x, bar.y, bar.w, bar.h, bar.h * 0.5);
     set(cr, WHITE, 0.07);
     cr.fill().ok();
-    if let Some(pct) = hm.water_pct {
+    if let Some(pct) = hm.filter_life_pct {
         let fill_w = bar.w * (pct.clamp(0, 100) as f64 / 100.0);
         if fill_w > 0.1 * u {
             round_rect(cr, bar.x, bar.y, fill_w, bar.h, bar.h * 0.5);
@@ -773,19 +937,24 @@ fn draw_sensor(cr: &cairo::Context, r: Rect, s: &ha::Sensor, name: &str, pal: &P
         UI_FONT,
         0.0,
     );
-    let temp_text = match s.temp_c {
+    let temp_part = match s.temp_c {
         Some(t) => format!("{:.1}°", t),
         None => "--°".to_string(),
     };
+    let hum_part = match s.hum {
+        Some(h) => format!("{}%", h),
+        None => "--%".to_string(),
+    };
+    let value_text = format!("{temp_part}/{hum_part}");
     draw_in_box(
         cr,
-        &temp_text,
+        &value_text,
         r.x + pad,
         r.y + 1.75 * u,
         2.35 * u,
         fit_size(
             cr,
-            &temp_text,
+            &value_text,
             2.05 * u,
             inner,
             pango::Weight::Semibold,
@@ -797,13 +966,13 @@ fn draw_sensor(cr: &cairo::Context, r: Rect, s: &ha::Sensor, name: &str, pal: &P
         MONO_FONT,
         0.0,
     );
-    let hum_text = match s.hum {
-        Some(h) => format!("湿度 {}%", h),
-        None => "湿度 --".to_string(),
+    let battery_text = match s.battery_pct {
+        Some(v) => format!("电量 {}%", v),
+        None => "电量 --".to_string(),
     };
     draw_in_box(
         cr,
-        &hum_text,
+        &battery_text,
         r.x + pad,
         r.y + 4.9 * u,
         1.15 * u,
@@ -814,7 +983,7 @@ fn draw_sensor(cr: &cairo::Context, r: Rect, s: &ha::Sensor, name: &str, pal: &P
         UI_FONT,
         0.0,
     );
-    // 底部细进度条表示湿度
+    // 底部细进度条表示电池电量
     let bar = Rect {
         x: r.x + pad,
         y: r.y + r.h - 1.25 * u,
@@ -824,8 +993,8 @@ fn draw_sensor(cr: &cairo::Context, r: Rect, s: &ha::Sensor, name: &str, pal: &P
     round_rect(cr, bar.x, bar.y, bar.w, bar.h, bar.h * 0.5);
     set(cr, WHITE, 0.08);
     cr.fill().ok();
-    if let Some(h) = s.hum {
-        let fw = bar.w * (h.clamp(0, 100) as f64 / 100.0);
+    if let Some(b) = s.battery_pct {
+        let fw = bar.w * (b.clamp(0, 100) as f64 / 100.0);
         if fw > 0.1 * u {
             round_rect(cr, bar.x, bar.y, fw, bar.h, bar.h * 0.5);
             set(cr, pal.today, 0.8);
@@ -834,71 +1003,169 @@ fn draw_sensor(cr: &cairo::Context, r: Rect, s: &ha::Sensor, name: &str, pal: &P
     }
 }
 
+fn sock_power_rect(r: Rect, u: f64) -> Rect {
+    let pad = 0.65 * u;
+    Rect {
+        x: r.x + r.w - pad - 2.35 * u,
+        y: r.y + 0.45 * u,
+        w: 2.35 * u,
+        h: 1.15 * u,
+    }
+}
+
 fn draw_socket(cr: &cairo::Context, r: Rect, sock: &ha::Socket, pal: &Palette, u: f64) {
     draw_card_bg(cr, r, pal, pal.accent, sock.on, u);
-    let pad = 0.7 * u;
+    let pad = 0.65 * u;
     let inner = r.w - 2.0 * pad;
+    let power = sock_power_rect(r, u);
+    let name_w = (power.x - r.x - pad - 0.25 * u).max(1.0 * u);
     draw_in_box(
         cr,
         &sock.name,
         r.x + pad,
-        r.y + 0.5 * u,
-        1.15 * u,
+        r.y + 0.38 * u,
+        1.12 * u,
         fit_size(
             cr,
             &sock.name,
-            0.94 * u,
-            inner,
+            0.86 * u,
+            name_w,
+            pango::Weight::Semibold,
+            UI_FONT,
+        ),
+        pal.text,
+        0.86,
+        pango::Weight::Semibold,
+        UI_FONT,
+        0.0,
+    );
+    if sock.locked {
+        draw_lock_pill(cr, power, pal.accent, pal, u);
+    } else {
+        draw_power_pill(cr, power, sock.on, pal.accent, pal, u);
+    }
+
+    // 模板 D：上方大功率，底部 今日 / 温度 / 近一月 三列等宽
+    let temp_text = match sock.temp_c {
+        Some(t) => format!("{:.0}°C", t),
+        None => "--°C".into(),
+    };
+    let today = sock
+        .today_kwh
+        .map(|v| format!("{:.1}", v))
+        .unwrap_or_else(|| "--".into());
+    let month = sock
+        .month_kwh
+        .map(|v| format!("{:.1}", v))
+        .unwrap_or_else(|| "--".into());
+    let power_v = sock
+        .power_w
+        .map(|v| format!("{:.0}", v))
+        .unwrap_or_else(|| "--".into());
+    let body_top = r.y + 1.55 * u;
+    let body_bottom = r.y + r.h - 0.35 * u;
+    let body_h = (body_bottom - body_top).max(2.0 * u);
+    let row_h = 1.18 * u;
+    let inset = (body_h * 0.09).min(0.65 * u);
+    let bottom_y = (body_bottom - row_h - inset).max(body_top + row_h + 0.1 * u);
+    let cx = r.center_x();
+    let col_gap = 0.15 * u;
+    let col_w = (inner - 2.0 * col_gap) / 3.0;
+    let col_center = |i: usize| r.x + pad + col_w / 2.0 + i as f64 * (col_w + col_gap);
+    // 底部左侧：今日用电
+    draw_in_box(
+        cr,
+        &today,
+        col_center(0),
+        bottom_y,
+        row_h,
+        fit_size(
+            cr,
+            &today,
+            1.36 * u,
+            col_w,
+            pango::Weight::Semibold,
+            MONO_FONT,
+        ),
+        if sock.on { pal.accent } else { pal.text },
+        if sock.on { 0.88 } else { 0.55 },
+        pango::Weight::Semibold,
+        MONO_FONT,
+        0.5,
+    );
+    // 底部中间：设备温度（无圆点）
+    draw_in_box(
+        cr,
+        &temp_text,
+        col_center(1),
+        bottom_y,
+        row_h,
+        fit_size(
+            cr,
+            &temp_text,
+            1.28 * u,
+            col_w,
             pango::Weight::Normal,
             UI_FONT,
         ),
         pal.text,
-        0.66,
+        0.62,
         pango::Weight::Normal,
         UI_FONT,
-        0.0,
+        0.5,
     );
-    // 右上状态点
-    let dot_r = 0.24 * u;
-    cr.arc(
-        r.x + r.w - pad - dot_r,
-        r.y + 1.06 * u,
-        dot_r,
-        0.0,
-        std::f64::consts::TAU,
-    );
-    if sock.on {
-        set(cr, pal.accent, 0.95);
-    } else {
-        set(cr, WHITE, 0.25);
-    }
-    cr.fill().ok();
+    // 底部右侧：近一月用电
     draw_in_box(
         cr,
-        if sock.on { "开" } else { "关" },
-        r.center_x(),
-        r.y + (r.h - 2.25 * u) / 2.0 - 0.15 * u,
-        2.25 * u,
-        2.25 * u,
+        &month,
+        col_center(2),
+        bottom_y,
+        row_h,
+        fit_size(
+            cr,
+            &month,
+            1.36 * u,
+            col_w,
+            pango::Weight::Semibold,
+            MONO_FONT,
+        ),
         if sock.on { pal.accent } else { pal.text },
-        if sock.on { 0.96 } else { 0.42 },
+        if sock.on { 0.88 } else { 0.55 },
         pango::Weight::Semibold,
-        UI_FONT,
+        MONO_FONT,
         0.5,
     );
+    // 当前功率：进一步上移，字体再放大
+    let center_top = body_top;
+    let center_h = (body_h * 0.54).max(2.6 * u);
+    let center_font = (center_h * 1.0).min(3.25 * u).max(1.8 * u);
     draw_in_box(
         cr,
-        "点开详情",
-        r.center_x(),
-        r.y + r.h - 1.65 * u,
-        1.15 * u,
-        0.74 * u,
-        pal.text,
-        0.38,
-        pango::Weight::Normal,
-        UI_FONT,
+        &power_v,
+        cx,
+        center_top,
+        center_h,
+        fit_size(
+            cr,
+            &power_v,
+            center_font,
+            inner * 0.56,
+            pango::Weight::Semibold,
+            MONO_FONT,
+        ),
+        if sock.on { pal.accent } else { pal.text },
+        if sock.on { 0.98 } else { 0.55 },
+        pango::Weight::Semibold,
+        MONO_FONT,
         0.5,
     );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SceneCardState {
+    ReadOnly,
+    Flash,
+    Idle,
 }
 
 fn draw_scene(
@@ -906,10 +1173,11 @@ fn draw_scene(
     r: Rect,
     scene: &ha::Scene,
     idx: usize,
-    flash: bool,
+    state: SceneCardState,
     pal: &Palette,
     u: f64,
 ) {
+    let flash = state == SceneCardState::Flash;
     let accent = accent_color(pal, idx);
     draw_card_bg(cr, r, pal, accent, flash, u);
     let pad = 0.6 * u;
@@ -947,9 +1215,14 @@ fn draw_scene(
         UI_FONT,
         0.5,
     );
+    let status = match state {
+        SceneCardState::ReadOnly => "只读",
+        SceneCardState::Flash => "已执行",
+        SceneCardState::Idle => "轻触执行",
+    };
     draw_in_box(
         cr,
-        if flash { "已执行" } else { "轻触执行" },
+        status,
         r.center_x(),
         r.y + r.h - 1.6 * u,
         1.05 * u,
@@ -1131,9 +1404,13 @@ fn draw_tv(cr: &cairo::Context, r: Rect, tv: &ha::Tv, name: &str, pal: &Palette,
     );
     draw_step_btn(cr, ctl.vol_dec, "-", accent, pal, u, dim);
     draw_step_btn(cr, ctl.vol_inc, "+", accent, pal, u, dim);
+    let vol_text = tv
+        .volume
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "--".into());
     draw_in_box(
         cr,
-        &tv.volume.to_string(),
+        &vol_text,
         ctl.right_x + ctl.right_w / 2.0,
         ctl.vol_dec.y,
         ctl.vol_dec.h,
@@ -1317,15 +1594,22 @@ fn draw_speaker(cr: &cairo::Context, r: Rect, sp: &ha::Speaker, name: &str, pal:
     round_rect(cr, bar.x, bar.y, bar.w, bar.h, bar.h * 0.5);
     set(cr, WHITE, 0.08);
     cr.fill().ok();
-    let frac = if sp.on && sp.playing { 0.36 } else { 0.22 };
-    if sp.on {
+    let frac = match (sp.position, sp.duration) {
+        (Some(p), Some(d)) if d > 0.0 => (p / d).clamp(0.0, 1.0),
+        _ => 0.0,
+    };
+    if sp.on && frac > 0.0 {
         round_rect(cr, bar.x, bar.y, bar.w * frac, bar.h, bar.h * 0.5);
         set(cr, accent, 0.85);
         cr.fill().ok();
     }
+    let time_text = match (sp.position, sp.duration) {
+        (Some(p), Some(d)) => format!("{} / {}", fmt_time(p), fmt_time(d)),
+        _ => "--:-- / --:--".into(),
+    };
     draw_in_box(
         cr,
-        "01:12 / 03:45",
+        &time_text,
         ctl.left_x,
         ctl.body + 3.8 * u,
         1.05 * u,
@@ -1368,9 +1652,13 @@ fn draw_speaker(cr: &cairo::Context, r: Rect, sp: &ha::Speaker, name: &str, pal:
     );
     draw_step_btn(cr, ctl.vol_dec, "-", accent, pal, u, dim);
     draw_step_btn(cr, ctl.vol_inc, "+", accent, pal, u, dim);
+    let vol_text = sp
+        .volume
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "--".into());
     draw_in_box(
         cr,
-        &sp.volume.to_string(),
+        &vol_text,
         ctl.right_x + ctl.right_w / 2.0,
         ctl.vol_dec.y,
         ctl.vol_dec.h,
@@ -1508,11 +1796,15 @@ fn draw_camera(cr: &cairo::Context, r: Rect, cam: &ha::Camera, st: &State, pal: 
         0.0,
         std::f64::consts::TAU,
     );
-    set(cr, pal.today, 0.95);
+    set(
+        cr,
+        if cam.online { pal.today } else { pal.text },
+        if cam.online { 0.95 } else { 0.35 },
+    );
     cr.fill().ok();
     draw_in_box(
         cr,
-        "LIVE",
+        if cam.online { "LIVE" } else { "OFFLINE" },
         live.x + 0.88 * u,
         live.y,
         live.h,
@@ -1526,7 +1818,7 @@ fn draw_camera(cr: &cairo::Context, r: Rect, cam: &ha::Camera, st: &State, pal: 
     // 中间占位提示
     draw_in_box(
         cr,
-        "摄像机预览占位",
+        "只读状态 · 未加载预览",
         preview.center_x(),
         preview.y + preview.h * 0.38,
         preview.h * 0.24,
@@ -1566,11 +1858,17 @@ fn draw_camera(cr: &cairo::Context, r: Rect, cam: &ha::Camera, st: &State, pal: 
     // 右侧参数
     let info_x = preview.x + preview.w + 0.9 * u;
     let info_w = (r.x + r.w - pad) - info_x;
+    let res_text = match (&cam.resolution, &cam.fps) {
+        (Some(r), Some(f)) => format!("{} · {} fps", r, f),
+        (Some(r), None) => r.clone(),
+        (None, Some(f)) => format!("-- · {} fps", f),
+        (None, None) => "--".into(),
+    };
     let lines = [
-        ("状态", if cam.online { "在线" } else { "离线" }),
-        ("分辨率", "1920×1080"),
-        ("编码", "H.264"),
-        ("帧率", "25 fps"),
+        ("状态", if cam.online { "在线" } else { "离线" }.to_string()),
+        ("品牌", cam.brand.clone().unwrap_or_else(|| "--".into())),
+        ("型号", cam.model.clone().unwrap_or_else(|| "--".into())),
+        ("分辨率", res_text),
     ];
     let row_h = (preview.h - 0.4 * u) / lines.len() as f64;
     for (i, (k, v)) in lines.iter().enumerate() {
@@ -1826,20 +2124,22 @@ fn draw_detail(cr: &cairo::Context, hg: &HaGeom, d: &Demo, idx: usize, pal: &Pal
         (
             "实时功率",
             if sock.on {
-                format!("{:.1} W", sock.power_w)
+                match sock.power_w {
+                    Some(p) => format!("{:.1} W", p),
+                    None => "-- W".into(),
+                }
             } else {
                 "0.0 W".into()
             },
         ),
-        ("今日用电", format!("{:.2} kWh", sock.today_kwh)),
         (
-            "通电时长",
-            if sock.on {
-                "2 小时 18 分".into()
-            } else {
-                "0 分钟".into()
+            "用电量",
+            match sock.today_kwh {
+                Some(v) => format!("{:.2} kWh", v),
+                None => "-- kWh".into(),
             },
         ),
+        ("通电时长", "--".into()),
         (
             "当前状态",
             if sock.on {
@@ -2034,7 +2334,14 @@ fn draw_page(
                 let flash = d
                     .scene_flash
                     .is_some_and(|(i, t)| i == idx && t.elapsed().as_secs_f64() < 1.2);
-                draw_scene(cr, r, scene, idx, flash, pal, u);
+                let state = if tile.entity_id.is_some() {
+                    SceneCardState::ReadOnly
+                } else if flash {
+                    SceneCardState::Flash
+                } else {
+                    SceneCardState::Idle
+                };
+                draw_scene(cr, r, scene, idx, state, pal, u);
             }
             ha::DeviceState::Tv(tv) => draw_tv(cr, r, tv, &tile.label, pal, u),
             ha::DeviceState::Speaker(sp) => draw_speaker(cr, r, sp, &tile.label, pal, u),
@@ -2091,8 +2398,62 @@ pub fn hit_test(w: i32, h: i32, g: &Geometry, d: &Demo, x: f64, y: f64) -> Optio
         if !r.contains(x, y) {
             continue;
         }
-        // 只读版本：已绑定 HA 实体的卡片不触发本地模拟控制
+        // 已绑定 HA 实体的卡片：仅加湿器放行开关/目标湿度/模式/自清洁，其余仍只读
         if tile.entity_id.is_some() {
+            if let ha::DeviceState::Socket(sock) = state {
+                if !sock.locked && sock_power_rect(r, u).contains(x, y) {
+                    return Some(Action::SocketToggle(idx));
+                }
+            }
+            if let ha::DeviceState::Ac(ac) = state {
+                let ctl = ac_ctl(r, u);
+                if ctl.power.contains(x, y) {
+                    return Some(Action::AcPower(idx));
+                }
+                let temp_enabled = ac.on && ac.mode != Some(ha::AcMode::Fan);
+                if temp_enabled && ctl.minus.contains(x, y) {
+                    return Some(Action::AcTempDec(idx));
+                }
+                if temp_enabled && ctl.plus.contains(x, y) {
+                    return Some(Action::AcTempInc(idx));
+                }
+                for (i, b) in ctl.modes.iter().enumerate() {
+                    if b.contains(x, y) {
+                        return Some(Action::AcMode(idx, i));
+                    }
+                }
+                if ctl.fan_minus.contains(x, y) {
+                    return Some(Action::AcFanStep(idx, -1));
+                }
+                if ctl.fan_plus.contains(x, y) {
+                    return Some(Action::AcFanStep(idx, 1));
+                }
+                if ctl.fan_auto.contains(x, y) {
+                    return Some(Action::AcFanAuto(idx));
+                }
+            }
+            if let ha::DeviceState::Humidifier(h) = state {
+                let ctl = hum_ctl(r, u);
+                if ctl.power.contains(x, y) {
+                    return Some(Action::HumPower(idx));
+                }
+                if ctl.minus.contains(x, y) {
+                    return Some(Action::HumTargetDec(idx));
+                }
+                if ctl.plus.contains(x, y) {
+                    return Some(Action::HumTargetInc(idx));
+                }
+                for (i, b) in ctl.modes.iter().enumerate() {
+                    if b.contains(x, y) {
+                        return Some(Action::HumMode(idx, i));
+                    }
+                }
+                if ctl.clean_btn.contains(x, y)
+                    && (h.self_clean_start_entity.is_some() || h.self_clean_stop_entity.is_some())
+                {
+                    return Some(Action::HumSelfClean(idx));
+                }
+            }
             continue;
         }
         match state {
@@ -2112,10 +2473,14 @@ pub fn hit_test(w: i32, h: i32, g: &Geometry, d: &Demo, x: f64, y: f64) -> Optio
                         return Some(Action::AcMode(idx, i));
                     }
                 }
-                for (i, b) in ctl.fans.iter().enumerate() {
-                    if b.contains(x, y) {
-                        return Some(Action::AcFan(idx, i));
-                    }
+                if ctl.fan_minus.contains(x, y) {
+                    return Some(Action::AcFanStep(idx, -1));
+                }
+                if ctl.fan_plus.contains(x, y) {
+                    return Some(Action::AcFanStep(idx, 1));
+                }
+                if ctl.fan_auto.contains(x, y) {
+                    return Some(Action::AcFanAuto(idx));
                 }
             }
             ha::DeviceState::Humidifier(_) => {
@@ -2135,7 +2500,15 @@ pub fn hit_test(w: i32, h: i32, g: &Geometry, d: &Demo, x: f64, y: f64) -> Optio
                     }
                 }
             }
-            ha::DeviceState::Socket(_) => return Some(Action::SocketOpen(idx)),
+            ha::DeviceState::Socket(sock) => {
+                if sock_power_rect(r, u).contains(x, y) {
+                    if !sock.locked {
+                        return Some(Action::SocketToggle(idx));
+                    }
+                    return None;
+                }
+                return Some(Action::SocketOpen(idx));
+            }
             ha::DeviceState::Scene(_) => return Some(Action::Scene(idx)),
             ha::DeviceState::Tv(_) => {
                 let ctl = tv_ctl(r, u);

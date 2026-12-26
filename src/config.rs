@@ -184,7 +184,7 @@ impl HaCfg {
         let path = ha_api_path();
         let body = format!(
             "# Life Dashboard Home Assistant 连接配置（含访问令牌，权限 600，不要提交到任何仓库）\n\
-             # 留空即关闭 HA 接入；当前版本仅做只读轮询，不会向设备发送控制指令\n\
+             # 留空即关闭 HA 接入；仅加湿器、空调、插座主开关会下发控制\n\
              ha_url={}\n\
              ha_token={}\n",
             self.url.trim().replace(['\n', '\r'], ""),
