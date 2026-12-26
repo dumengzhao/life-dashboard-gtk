@@ -412,6 +412,7 @@ fn shot(path: &str, w: i32, h: i32, dark: bool, with_data: bool) {
     let mut st = make_state();
     st.theme_dark = dark;
     st.cyber = !std::env::args().any(|a| a == "--classic");
+    render::set_white_text(!std::env::args().any(|a| a == "--color-text"));
     eprintln!("[shot] state ok");
     if let Some(k) = effect_arg(&std::env::args().collect::<Vec<_>>()) {
         st.effect.set_kind(k);
@@ -1878,6 +1879,7 @@ fn main() {
     if args.iter().any(|a| a == "--classic") {
         st.borrow_mut().cyber = false;
     }
+    render::set_white_text(!args.iter().any(|a| a == "--color-text"));
     // 强制天气特效（测试/截图用）：--effect rain|snow|sleet
     if let Some(kind) = effect_arg(&args) {
         let mut s = st.borrow_mut();

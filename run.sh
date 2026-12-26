@@ -6,7 +6,4 @@ set -e
 cd "$(dirname "$0")"
 BIN=./target/release/life-panel
 [ -x "$BIN" ] || cargo build --release
-if [ "$1" = "--full" ]; then
-    exec "$BIN" --full
-fi
-exec "$BIN"
+exec "$BIN" "$@"

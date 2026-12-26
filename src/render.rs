@@ -67,6 +67,42 @@ pub(crate) fn set(cr: &cairo::Context, c: (f64, f64, f64), a: f64) {
     cr.set_source_rgba(c.0, c.1, c.2, a);
 }
 
+// 白字配色（默认启用，--color-text 可恢复彩色文字）：仅改文字，背景与图形配色保持不变
+std::thread_local! {
+    static WHITE_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+pub(crate) fn set_white_text(on: bool) {
+    WHITE_TEXT.with(|v| v.set(on));
+}
+pub(crate) fn white_text() -> bool {
+    WHITE_TEXT.with(|v| v.get())
+}
+pub(crate) fn ink(c: (f64, f64, f64)) -> (f64, f64, f64) {
+    if white_text() {
+        WHITE
+    } else {
+        c
+    }
+}
+
+/// 读取当前 solid 笔刷的透明度，白字模式保留原有透明度（避免底层水印变实白）
+fn current_alpha(cr: &cairo::Context) -> f64 {
+    cairo::SolidPattern::try_from(cr.source())
+        .ok()
+        .and_then(|p| p.rgba().ok())
+        .map(|(_, _, _, a)| a)
+        .unwrap_or(1.0)
+}
+
+/// 文字绘制入口：白字模式下强制白色填充（保留原透明度，不改背景与图形）
+fn show_layout(cr: &cairo::Context, l: &pango::Layout) {
+    if white_text() {
+        let a = current_alpha(cr);
+        cr.set_source_rgba(WHITE.0, WHITE.1, WHITE.2, a);
+    }
+    pangocairo::functions::show_layout(cr, l);
+}
+
 /// 霓虹文字：先用字形路径描一圈低透明宽边做辉光，再正常填充
 #[allow(clippy::too_many_arguments)]
 fn draw_text_neon(
@@ -86,14 +122,14 @@ fn draw_text_neon(
     cr.save().ok();
     cr.move_to(x0, y_top);
     pangocairo::functions::layout_path(cr, &l);
-    set(cr, c, 0.28);
+    set(cr, ink(c), 0.28);
     cr.set_line_width((size * 0.09).max(2.0));
     cr.set_line_join(cairo::LineJoin::Round);
     cr.stroke().ok();
     cr.restore().ok();
     cr.move_to(x0, y_top);
-    set(cr, c, 1.0);
-    pangocairo::functions::show_layout(cr, &l);
+    set(cr, ink(c), 1.0);
+    show_layout(cr, &l);
     (w as f64, h as f64)
 }
 
@@ -158,7 +194,7 @@ fn draw_big_temp_glow(
     cr.save().ok();
     cr.move_to(x - ix, top);
     pangocairo::functions::layout_path(cr, &l);
-    set(cr, glow, 0.24);
+    set(cr, ink(glow), 0.24);
     cr.set_line_width((size * 0.07).max(2.0));
     cr.set_line_join(cairo::LineJoin::Round);
     cr.stroke().ok();
@@ -204,7 +240,7 @@ fn draw_big_temp_gradient(
                         let l = layout(&cc, &text, size, pango::Weight::Semibold, MONO_FONT);
                         cc.set_source_rgb(1.0, 1.0, 1.0);
                         cc.move_to(0.0, 0.0);
-                        pangocairo::functions::show_layout(&cc, &l);
+                        show_layout(&cc, &l);
                         let ink_top = box_y + (box_h - h) / 2.0;
                         *slot = Some(TempCache {
                             key: key.clone(),
@@ -223,7 +259,8 @@ fn draw_big_temp_gradient(
             }
         }
         if let Some(c) = slot.as_ref() {
-            let grad = temp_wave_gradient(c.ink_top, c.ink_h, st.anim, pal.accent, pal.today);
+            let grad =
+                temp_wave_gradient(c.ink_top, c.ink_h, st.anim, ink(pal.accent), ink(pal.today));
             cr.save().ok();
             cr.set_source(&grad).ok();
             cr.mask_surface(&c.mask, c.place_x, c.place_y).ok();
@@ -234,11 +271,11 @@ fn draw_big_temp_gradient(
     // HiDPI 或遮罩创建失败时直接实时绘制渐变文字
     let (l, _w, h, iy, ix) = ink_run(cr, &text, size, pango::Weight::Semibold, MONO_FONT);
     let ink_top = box_y + (box_h - h) / 2.0;
-    let grad = temp_wave_gradient(ink_top, h, st.anim, pal.accent, pal.today);
+    let grad = temp_wave_gradient(ink_top, h, st.anim, ink(pal.accent), ink(pal.today));
     cr.save().ok();
     cr.move_to(box_x - ix, ink_top - iy);
     cr.set_source(&grad).ok();
-    pangocairo::functions::show_layout(cr, &l);
+    show_layout(cr, &l);
     cr.restore().ok();
 }
 
@@ -260,14 +297,14 @@ fn draw_in_box_neon(
     cr.save().ok();
     cr.move_to(x - w * anchor - ix, top);
     pangocairo::functions::layout_path(cr, &l);
-    set(cr, c, 0.24);
+    set(cr, ink(c), 0.24);
     cr.set_line_width((size * 0.07).max(2.0));
     cr.set_line_join(cairo::LineJoin::Round);
     cr.stroke().ok();
     cr.restore().ok();
     cr.move_to(x - w * anchor - ix, top);
-    set(cr, c, 1.0);
-    pangocairo::functions::show_layout(cr, &l);
+    set(cr, ink(c), 1.0);
+    show_layout(cr, &l);
     w
 }
 
@@ -318,8 +355,8 @@ pub(crate) fn draw_text(
     let (w, h) = l.pixel_size();
     let x0 = x - w as f64 * anchor;
     cr.move_to(x0, y_top);
-    set(cr, c, a);
-    pangocairo::functions::show_layout(cr, &l);
+    set(cr, ink(c), a);
+    show_layout(cr, &l);
     (w as f64, h as f64)
 }
 
@@ -360,8 +397,8 @@ pub(crate) fn draw_in_box(
     let (l, w, h, iy, ix) = ink_run(cr, text, size, weight, family);
     let top = box_y + (box_h - h) / 2.0 - iy;
     cr.move_to(x - w * anchor - ix, top);
-    set(cr, c, a);
-    pangocairo::functions::show_layout(cr, &l);
+    set(cr, ink(c), a);
+    show_layout(cr, &l);
     w
 }
 
@@ -1017,19 +1054,19 @@ fn draw_clock_3d(
             start_x + fw as f64,
             st.anim,
             0.32,
-            pal.accent,
-            pal.today,
+            ink(pal.accent),
+            ink(pal.today),
         );
         cr.save().ok();
         cr.move_to(start_x, clock_y);
         pangocairo::functions::layout_path(cr, &l);
-        set(cr, pal.select, 0.38);
+        set(cr, ink(pal.select), 0.38);
         cr.set_line_width((clock_size * 0.08).max(2.0));
         cr.set_line_join(cairo::LineJoin::Round);
         cr.stroke().ok();
         cr.move_to(start_x, clock_y);
         cr.set_source(&grad).ok();
-        pangocairo::functions::show_layout(cr, &l);
+        show_layout(cr, &l);
         cr.restore().ok();
         return;
     }
@@ -1071,12 +1108,13 @@ fn draw_clock_3d(
                     let c = (0.04 * (1.0 - u), 0.18 + 0.44 * u, 0.38 + 0.47 * u);
                     cc.move_to(pad + dx * t, oy);
                     cc.set_source_rgb(c.0, c.1, c.2);
-                    pangocairo::functions::show_layout(&cc, &l);
+                    show_layout(&cc, &l);
                 }
                 // 整段统一的青→洋红描边辉光
                 let glow = cairo::LinearGradient::new(pad, 0.0, pad + fw as f64, 0.0);
-                glow.add_color_stop_rgba(0.0, pal.accent.0, pal.accent.1, pal.accent.2, 0.38);
-                glow.add_color_stop_rgba(1.0, pal.today.0, pal.today.1, pal.today.2, 0.38);
+                let (g0, g1) = (ink(pal.accent), ink(pal.today));
+                glow.add_color_stop_rgba(0.0, g0.0, g0.1, g0.2, 0.38);
+                glow.add_color_stop_rgba(1.0, g1.0, g1.1, g1.2, 0.38);
                 cc.set_line_width((clock_size * 0.08).max(2.0));
                 cc.set_line_join(cairo::LineJoin::Round);
                 cc.move_to(pad, pad);
@@ -1093,7 +1131,7 @@ fn draw_clock_3d(
                 let lm = layout(&mc, text, clock_size, pango::Weight::Semibold, MONO_FONT);
                 mc.set_source_rgb(1.0, 1.0, 1.0);
                 mc.move_to(0.0, 0.0);
-                pangocairo::functions::show_layout(&mc, &lm);
+                show_layout(&mc, &lm);
             }
             *slot = Some(ClockCache {
                 key,
@@ -1120,8 +1158,8 @@ fn draw_clock_3d(
             face_x + c.face_w,
             st.anim,
             0.32,
-            pal.accent,
-            pal.today,
+            ink(pal.accent),
+            ink(pal.today),
         );
         cr.save().ok();
         cr.set_source(&grad).ok();
@@ -1152,18 +1190,36 @@ fn draw_left_dynamic(
     let clock_lift = 2.44 * v;
     let clock_x = x0 + width / 2.0;
     let clock_y = y0 + 0.5 * v + (time_h - 0.5 * v - clock_size * 1.2) / 2.0 - clock_lift;
-    if pal.cyber {
+    if pal.cyber && !white_text() {
         draw_clock_3d(cr, g, st, clock_cache, clock_x, clock_y, clock_size);
     } else {
+        let clock_weight = if white_text() {
+            pango::Weight::Semibold
+        } else {
+            pango::Weight::Normal
+        };
+        if white_text() {
+            // 与主温度一致的一圈柔和外沿阴影（白字模式）
+            let l = layout(cr, &st.clock, clock_size, clock_weight, UI_FONT);
+            let (cw, _) = l.pixel_size();
+            cr.save().ok();
+            cr.move_to(clock_x - cw as f64 / 2.0, clock_y);
+            pangocairo::functions::layout_path(cr, &l);
+            set(cr, WHITE, 0.28);
+            cr.set_line_width((clock_size * 0.09).max(2.0));
+            cr.set_line_join(cairo::LineJoin::Round);
+            cr.stroke().ok();
+            cr.restore().ok();
+        }
         draw_text(
             cr,
             &st.clock,
             clock_x,
             clock_y,
             clock_size,
-            pal.accent,
+            ink(pal.accent),
             1.0,
-            pango::Weight::Normal,
+            clock_weight,
             UI_FONT,
             0.5,
         );
@@ -1300,7 +1356,11 @@ fn draw_calendar(
         x0 + cg.cal_w / 2.0,
         cg.cal_y + (cg.total_h - bgh) / 2.0,
         bg_size,
-        pal.month_bg,
+        if white_text() {
+            (0.5, 0.5, 0.5)
+        } else {
+            pal.month_bg
+        },
         if pal.cyber { 0.34 } else { 0.5 },
         pango::Weight::Bold,
         UI_FONT,
@@ -2204,15 +2264,15 @@ fn draw_hourly_line_dynamic(cr: &cairo::Context, g: &Geometry, st: &State) {
             cr.line_to(p.0, p.1);
         }
         cr.set_line_width(WAVE_LINE_GLOW_U * g.u);
-        set(cr, pal.accent, 0.18);
+        set(cr, ink(pal.accent), 0.18);
         cr.stroke_preserve().ok();
         let grad = line_wave_gradient(
             hg.start_x,
             hg.start_x + hg.col_w * hg.n as f64,
-            st.anim,
+            if white_text() { 0.0 } else { st.anim },
             g.u,
-            pal.accent,
-            pal.today,
+            ink(pal.accent),
+            ink(pal.today),
         );
         cr.set_source(&grad).ok();
         cr.set_line_width(WAVE_LINE_W_U * g.u);
@@ -2488,8 +2548,10 @@ fn draw_day7_lines_dynamic(cr: &cairo::Context, g: &Geometry, st: &State) {
     let x_first = hg.centers[0];
     let x_last = *hg.centers.last().unwrap_or(&x_first);
     // 两条 7 日折线与小时折线使用同一波形速度与方向
-    let grad_high = line_wave_gradient(x_first, x_last, st.anim, g.u, pal.accent, pal.today);
-    let grad_low = line_wave_gradient(x_first, x_last, st.anim, g.u, pal.accent, pal.today);
+    let anim = if white_text() { 0.0 } else { st.anim };
+    let (c1, c2) = (ink(pal.accent), ink(pal.today));
+    let grad_high = line_wave_gradient(x_first, x_last, anim, g.u, c1, c2);
+    let grad_low = line_wave_gradient(x_first, x_last, anim, g.u, c1, c2);
     let draw_series = |vals: &[Option<f64>], grad: &cairo::LinearGradient, high: bool| {
         let mut has_any = false;
         let mut prev = false;
@@ -2517,7 +2579,7 @@ fn draw_day7_lines_dynamic(cr: &cairo::Context, g: &Geometry, st: &State) {
             cr.save().ok();
             cr.set_line_cap(cairo::LineCap::Round);
             cr.set_line_join(cairo::LineJoin::Round);
-            set(cr, pal.select, 0.16);
+            set(cr, ink(pal.select), 0.16);
             cr.set_line_width(WAVE_LINE_GLOW_U * g.u);
             cr.stroke_preserve().ok();
             cr.set_source(grad).ok();
@@ -2799,17 +2861,21 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
             round_rect(cr, ix, iy, item_w, item_h, 1.5 * u);
             cr.set_source_rgba(0.025, 0.012, 0.085, 0.48);
             cr.fill().ok();
-            // 卡片边框：上下渐变，第一天（偶数）上=青→下=洋红，次日反转
-            let (top_col, bot_col) = if i.is_multiple_of(2) {
-                (pal.accent, pal.today)
+            if white_text() {
+                set(cr, WHITE, 0.95);
             } else {
-                (pal.today, pal.accent)
-            };
-            let grad = cairo::LinearGradient::new(0.0, iy, 0.0, iy + item_h);
-            grad.add_color_stop_rgba(0.0, top_col.0, top_col.1, top_col.2, 0.55);
-            grad.add_color_stop_rgba(1.0, bot_col.0, bot_col.1, bot_col.2, 0.55);
+                // 卡片边框：上下渐变，第一天（偶数）上=青→下=洋红，次日反转
+                let (top_col, bot_col) = if i.is_multiple_of(2) {
+                    (pal.accent, pal.today)
+                } else {
+                    (pal.today, pal.accent)
+                };
+                let grad = cairo::LinearGradient::new(0.0, iy, 0.0, iy + item_h);
+                grad.add_color_stop_rgba(0.0, top_col.0, top_col.1, top_col.2, 0.55);
+                grad.add_color_stop_rgba(1.0, bot_col.0, bot_col.1, bot_col.2, 0.55);
+                cr.set_source(&grad).ok();
+            }
             round_rect(cr, ix, iy, item_w, item_h, 1.5 * u);
-            cr.set_source(&grad).ok();
             cr.set_line_width(0.2 * u);
             cr.stroke().ok();
         } else {
@@ -2989,7 +3055,15 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
             pal.today
         };
         round_rect(cr, ix, iy, z_col, z_item_h, 0.6 * u);
-        if pal.cyber {
+        if white_text() {
+            if on {
+                set(cr, WHITE, 0.20);
+                cr.fill_preserve().ok();
+                set(cr, WHITE, 0.95);
+            } else {
+                set(cr, (0.45, 0.45, 0.45), 0.85);
+            }
+        } else if pal.cyber {
             if on {
                 set(cr, alt, 0.20);
                 cr.fill_preserve().ok();
