@@ -1913,6 +1913,7 @@ fn main() {
     area.add_events(
         gdk::EventMask::BUTTON_PRESS_MASK
             | gdk::EventMask::BUTTON_MOTION_MASK
+            | gdk::EventMask::POINTER_MOTION_MASK
             | gdk::EventMask::BUTTON_RELEASE_MASK
             | gdk::EventMask::TOUCH_MASK
             | gdk::EventMask::KEY_PRESS_MASK,
@@ -1933,6 +1934,76 @@ fn main() {
         load_startup_full().unwrap_or(false)
     };
     let fs = Rc::new(Cell::new(start_full));
+
+    // 全屏闲置 3 秒后隐藏鼠标指针，鼠标移动/按键时恢复
+    let cursor_last_activity = Rc::new(Cell::new(Instant::now()));
+    let cursor_hidden = Rc::new(Cell::new(false));
+    let blank_cursor = gdk::Display::default()
+        .and_then(|d| gdk::Cursor::for_display(&d, gdk::CursorType::BlankCursor));
+    {
+        let area_show = area.clone();
+        let last = cursor_last_activity.clone();
+        let hidden = cursor_hidden.clone();
+        let show: Rc<dyn Fn()> = Rc::new(move || {
+            last.set(Instant::now());
+            if hidden.replace(false) {
+                if let Some(w) = area_show.window() {
+                    w.set_cursor(None);
+                }
+            }
+        });
+        {
+            let show = show.clone();
+            area.connect_motion_notify_event(move |_, _| {
+                show();
+                glib::Propagation::Proceed
+            });
+        }
+        // 单击/松手也视为活动（连接顺序先于后面的业务事件处理器）
+        let show_p = show.clone();
+        area.connect_button_press_event(move |_, _| {
+            show_p();
+            glib::Propagation::Proceed
+        });
+        let show_r = show.clone();
+        area.connect_button_release_event(move |_, _| {
+            show_r();
+            glib::Propagation::Proceed
+        });
+    }
+    {
+        let fs = fs.clone();
+        let area = area.clone();
+        let last = cursor_last_activity.clone();
+        let hidden = cursor_hidden.clone();
+        let blank = blank_cursor.clone();
+        let was_full = Rc::new(Cell::new(false));
+        glib::timeout_add_local(Duration::from_millis(250), move || {
+            let full = fs.get();
+            if full != was_full.get() {
+                was_full.set(full);
+                last.set(Instant::now());
+                if !full && hidden.replace(false) {
+                    if let Some(w) = area.window() {
+                        w.set_cursor(None);
+                    }
+                }
+            }
+            if full && last.get().elapsed() >= Duration::from_secs(3) {
+                if !hidden.replace(true) {
+                    if let Some(w) = area.window() {
+                        w.set_cursor(blank.as_ref());
+                    }
+                }
+            } else if !full {
+                if let Some(w) = area.window() {
+                    w.set_cursor(None);
+                }
+                hidden.set(false);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
 
     // 设置 = 独立顶层窗口（无 parent / 非模态）。打开前若面板是全屏，先退出全屏，
     // 否则设置窗口可能被全屏面板盖住；关闭时再恢复。
@@ -2516,7 +2587,7 @@ fn main() {
                 Msg::HaBootSnapshot(res) => match res {
                     Ok((entities, devices)) if ha_api::configured(&s.ha_cfg) => {
                         let mut layout = s.ha.layout.clone();
-                        if ha_api::migrate_layout(&mut layout, &devices) {
+                        if ha_api::sync_layout_with_devices(&mut layout, &devices).changed > 0 {
                             if let Err(e) = layout.save() {
                                 eprintln!("[ha] 迁移布局保存失败：{e}");
                             }

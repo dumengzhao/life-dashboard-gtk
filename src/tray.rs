@@ -177,7 +177,8 @@ pub fn spawn(
         update_ready: false,
         update_busy: false,
     };
-    match tray.spawn() {
+    // 开机自启时可能早于桌面托盘 watcher 就绪：先注册并等 watcher 上线，避免托盘图标丢失
+    match tray.assume_sni_available(true).spawn() {
         Ok(h) => Some(h),
         Err(e) => {
             eprintln!("[tray] 托盘初始化失败: {e}");

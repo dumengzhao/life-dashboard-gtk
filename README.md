@@ -81,6 +81,7 @@ journalctl --user -u life-panel -f      # 看日志
 - **关窗 = 收进托盘**（进程继续跑）；托盘「显示面板」或单击图标叫回
 - **真正退出**：托盘「退出面板」，或 `systemctl --user stop life-panel`
 - 是否全屏由 `~/.config/life-panel/startup_full` 决定（托盘「启动时全屏」可切换，立即生效且下次启动沿用）
+- 全屏时鼠标静置 3 秒后自动隐藏指针，移动或点击即恢复；退出全屏自动恢复
 
 ## 配置文件与状态
 
@@ -100,7 +101,7 @@ journalctl --user -u life-panel -f      # 看日志
 
 ### Home Assistant 接入
 
-在「智能家居设置」窗口填写 HA 地址与长期访问令牌，点击「测试连接并拉取实体」；设置窗通过 WebSocket 查询 `config/device_registry/list` 与 `config/entity_registry/list` 获取设备列表并按设备聚合，每台设备只取一个主控实体（如空调优先于其温湿度附属传感器）生成一张卡片；左侧勾选加入/显示，点「移除」删除卡片。面板状态通过 WebSocket 订阅 `state_changed` 事件实时更新（连接/重连时及每 30 秒用 `GET /api/states` 做一次全量兜底，未配置时不连接）；加湿器卡片已接入控制：开关调用 `humidifier.turn_on/turn_off`、模式调用 `humidifier.set_mode`、目标湿度调用 `humidifier.set_humidity`、自清洁调用 `button.press`；空调卡片接入 `climate.turn_on/turn_off`、`set_temperature`、`set_hvac_mode`、`set_fan_mode`（自动/1-7 档）；插座卡片主开关接入 `switch.turn_on/turn_off`，检测到物理控制锁时显示锁图标并禁用点击；其余设备卡片点击仍只读。地址或令牌留空即关闭并回到空布局。
+在「智能家居设置」窗口填写 HA 地址与长期访问令牌，点击「测试连接并拉取实体」或左侧设备列表上方的「更新设备信息」；设置窗通过 WebSocket 查询 `config/device_registry/list` 与 `config/entity_registry/list` 获取整个设备列表并按设备聚合，每台设备只取一个主控实体（如空调优先于其温湿度附属传感器）生成一张卡片；左侧勾选加入/显示，点「移除」删除卡片。在 HA 中改了设备名称、增删设备或调整实体后，点「更新设备信息」会重新拉取整份设备注册表并同步所有卡片的名称、主控实体与补充实体（面板启动时也会自动同步一次）。面板状态通过 WebSocket 订阅 `state_changed` 事件实时更新（连接/重连时及每 30 秒用 `GET /api/states` 做一次全量兜底，未配置时不连接）；加湿器卡片已接入控制：开关调用 `humidifier.turn_on/turn_off`、模式调用 `humidifier.set_mode`、目标湿度调用 `humidifier.set_humidity`、自清洁调用 `button.press`；空调卡片接入 `climate.turn_on/turn_off`、`set_temperature`、`set_hvac_mode`、`set_fan_mode`（自动/1-7 档）；插座卡片主开关接入 `switch.turn_on/turn_off`，检测到物理控制锁时显示锁图标并禁用点击；其余设备卡片点击仍只读。地址或令牌留空即关闭 HA 接入并回到本地模拟状态（已保存布局保留）。
 
 ```ini
 # ~/.config/life-panel/network.conf   chmod 600

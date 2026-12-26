@@ -656,7 +656,7 @@ pub struct HaSettingsUi {
     ha_token: gtk::Entry,
     ha_status: gtk::Label,
     rebuild: Rc<dyn Fn()>,
-    refresh: Rc<dyn Fn()>,
+    refresh: Rc<dyn Fn(bool)>,
     error: gtk::Label,
     area: gtk::DrawingArea,
 }
@@ -701,7 +701,7 @@ impl HaSettingsUi {
         card.add(&title);
 
         let hint = gtk::Label::new(Some(
-            "左侧设备来自 Home Assistant API 设备注册表：每台设备只生成一个主控卡片；勾选加入/显示，移除删除卡片；拖动右侧卡片调整位置。当前仅只读轮询显示，不会控制设备。",
+            "左侧设备来自 Home Assistant 设备注册表：每台设备只生成一个主控卡片；在 HA 改了名称或增删设备后，点「更新设备信息」刷新整个设备列表。勾选加入/显示，移除删除卡片；拖动右侧卡片调整位置。",
         ));
         hint.set_xalign(0.0);
         hint.set_line_wrap(true);
@@ -709,7 +709,7 @@ impl HaSettingsUi {
         hint.style_context().add_class("lp-hint");
         card.add(&hint);
 
-        // Home Assistant 只读连接配置
+        // Home Assistant 连接配置
         let ha_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
         let ha_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let url_lbl = gtk::Label::new(Some("HA 地址"));
@@ -731,7 +731,7 @@ impl HaSettingsUi {
         ha_row.add(&test_btn);
         ha_box.add(&ha_row);
         let ha_status = gtk::Label::new(Some(
-            "只读模式：留空地址或令牌则关闭 HA；仅轮询实体状态，不发送任何控制指令。",
+            "留空地址或令牌则关闭 HA；状态实时订阅，空调/加湿器/插座主开关会下发控制。",
         ));
         ha_status.set_xalign(0.0);
         ha_status.set_line_wrap(true);
@@ -754,16 +754,22 @@ impl HaSettingsUi {
         let area = gtk::DrawingArea::new();
 
         let left_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let list_header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let list_title = gtk::Label::new(Some("设备列表"));
+        list_title.set_xalign(0.0);
+        list_title.set_hexpand(true);
+        list_title.style_context().add_class("lp-label");
+        let update_btn = gtk::Button::with_label("更新设备信息");
+        update_btn.set_tooltip_text(Some("重新拉取 Home Assistant 设备注册表并同步所有卡片"));
+        list_header.add(&list_title);
+        list_header.add(&update_btn);
+        left_box.add(&list_header);
         let list_scroll =
             gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
         list_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         list_scroll.set_size_request(270, 380);
         let list_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
         list_box.set_border_width(4);
-        let list_title = gtk::Label::new(Some("设备（动态生成，可增删）"));
-        list_title.set_xalign(0.0);
-        list_title.style_context().add_class("lp-label");
-        list_box.add(&list_title);
         list_scroll.add(&list_box);
         left_box.add(&list_scroll);
         body.add(&left_box);
@@ -1276,7 +1282,7 @@ impl HaSettingsUi {
                         }
                         let bind_combo = gtk::ComboBoxText::with_entry();
                         bind_combo.set_tooltip_text(Some(
-                            "选择或输入 Home Assistant entity_id（只读，不会发送控制指令）",
+                            "选择或输入 Home Assistant entity_id（手动绑定）",
                         ));
                         bind_combo.set_margin_start(16);
                         {
@@ -1306,7 +1312,7 @@ impl HaSettingsUi {
         populate_sensor_combo(&combo, &default);
         rebuild();
 
-        let refresh: Rc<dyn Fn()> = {
+        let refresh: Rc<dyn Fn(bool)> = {
             let state = state.clone();
             let bindings_rc = bindings_rc.clone();
             let entities = entities.clone();
@@ -1317,16 +1323,20 @@ impl HaSettingsUi {
             let ha_url = ha_url.clone();
             let ha_token = ha_token.clone();
             let ha_status = ha_status.clone();
-            Rc::new(move || {
+            Rc::new(move |is_update: bool| {
                 let cfg = HaCfg {
                     url: ha_url.text().trim().to_string(),
                     token: ha_token.text().trim().to_string(),
                 };
                 if !cfg.configured() {
-                    ha_status.set_text("请填写 HA 地址和长期访问令牌（只读模式）");
+                    ha_status.set_text("请填写 HA 地址和长期访问令牌");
                     return;
                 }
-                ha_status.set_text("正在拉取设备注册表与实时状态…");
+                ha_status.set_text(if is_update {
+                    "正在更新整个设备列表并同步卡片信息…"
+                } else {
+                    "正在拉取设备注册表与实时状态…"
+                });
                 #[allow(deprecated)]
                 let (ctx, crx) = glib::MainContext::channel::<
                     Result<(Vec<HaEntity>, Vec<HaDevice>), String>,
@@ -1343,15 +1353,39 @@ impl HaSettingsUi {
                     crx.attach(None, move |res| {
                         match res {
                             Ok((entity_list, device_list)) => {
+                                let old_devices = devices.borrow().clone();
                                 *entities.borrow_mut() = entity_list.clone();
                                 *devices.borrow_mut() = device_list.clone();
                                 let n = device_list.len();
-                                let (total, auto_added) = {
+                                let added = device_list
+                                    .iter()
+                                    .filter(|d| !old_devices.iter().any(|o| o.id == d.id))
+                                    .count();
+                                let removed = old_devices
+                                    .iter()
+                                    .filter(|o| !device_list.iter().any(|d| d.id == o.id))
+                                    .count();
+                                let (total, auto_added, synced) = {
                                     let mut s = state.borrow_mut();
                                     let mut auto_added = 0usize;
-                                    // 旧布局若把设备附属开关/传感器当成主控，自动迁移到主控实体并补齐补充实体
-                                    if ha_api::migrate_layout(&mut s.layout, &device_list) {
+                                    // 先保留本地列表中尚未保存的手动绑定，再用最新设备注册表同步
+                                    let values = combo_bindings(&bindings_rc.borrow());
+                                    for tile in &mut s.layout.tiles {
+                                        if let Some(v) = values
+                                            .iter()
+                                            .find(|(id, _)| id == &tile.id)
+                                            .and_then(|(_, v)| v.clone())
+                                        {
+                                            tile.entity_id = Some(v);
+                                        }
+                                    }
+                                    let synced = ha_api::sync_layout_with_devices(
+                                        &mut s.layout,
+                                        &device_list,
+                                    );
+                                    if synced.changed > 0 {
                                         s.preview = s.layout.clone();
+                                        populate_sensor_combo(&sensor_combo, &s.layout);
                                     }
                                     let all_unbound = !s.layout.tiles.is_empty()
                                         && s.layout.tiles.iter().all(|t| t.entity_id.is_none());
@@ -1368,32 +1402,41 @@ impl HaSettingsUi {
                                             populate_sensor_combo(&sensor_combo, &s.layout);
                                         }
                                     } else {
-                                        // 保留本地列表中尚未保存的手动绑定
-                                        let values = combo_bindings(&bindings_rc.borrow());
-                                        for tile in &mut s.layout.tiles {
-                                            if let Some(v) = values
-                                                .iter()
-                                                .find(|(id, _)| id == &tile.id)
-                                                .and_then(|(_, v)| v.clone())
-                                            {
-                                                tile.entity_id = Some(v);
-                                            }
-                                        }
                                         s.preview = s.layout.clone();
                                     }
-                                    (s.layout.tiles.len(), auto_added)
+                                    (s.layout.tiles.len(), auto_added, synced)
                                 };
                                 rebuild();
                                 area.queue_draw();
-                                let extra = if auto_added > 0 {
-                                    format!("；已按设备生成 {auto_added} 张主控卡片")
+                                let mut extra = String::new();
+                                if auto_added > 0 {
+                                    extra.push_str(&format!(
+                                        "；已按设备生成 {auto_added} 张主控卡片"
+                                    ));
+                                }
+                                let prefix = if is_update {
+                                    let mut parts = vec![format!("共 {n} 个设备")];
+                                    if added > 0 {
+                                        parts.push(format!("新增 {added} 台"));
+                                    }
+                                    if removed > 0 {
+                                        parts.push(format!("移除 {removed} 台"));
+                                    }
+                                    if synced.renamed > 0 {
+                                        parts.push(format!("更新 {} 个名称", synced.renamed));
+                                    }
+                                    if synced.changed > synced.renamed {
+                                        parts.push(format!("同步 {} 张卡片实体", synced.changed));
+                                    }
+                                    format!(
+                                        "已更新设备信息：{}；面板 {} 张卡片",
+                                        parts.join("，"),
+                                        total
+                                    )
                                 } else {
-                                    String::new()
+                                    format!("已连接，共 {n} 个设备，面板 {total} 张卡片")
                                 };
-                                ha_status.set_text(&format!(
-                                    "已连接（只读），共 {} 个设备，面板 {} 张卡片{}",
-                                    n, total, extra
-                                ));
+                                ha_status.set_text(&format!("{prefix}{extra}"));
                             }
                             Err(e) => ha_status.set_text(&format!("连接失败：{e}")),
                         }
@@ -1407,7 +1450,11 @@ impl HaSettingsUi {
         };
         {
             let refresh = refresh.clone();
-            test_btn.connect_clicked(move |_| refresh());
+            test_btn.connect_clicked(move |_| refresh(false));
+        }
+        {
+            let refresh = refresh.clone();
+            update_btn.connect_clicked(move |_| refresh(true));
         }
 
         body.add(&area);
@@ -1607,10 +1654,10 @@ impl HaSettingsUi {
         self.ha_token.set_text(&cfg.token);
         (self.rebuild)();
         if cfg.configured() {
-            (self.refresh)();
+            (self.refresh)(false);
         } else {
             self.ha_status.set_text(
-                "只读模式：留空地址或令牌则关闭 HA；仅轮询实体状态，不发送任何控制指令。",
+                "留空地址或令牌则关闭 HA；状态实时订阅，空调/加湿器/插座主开关会下发控制。",
             );
         }
         self.present(token);

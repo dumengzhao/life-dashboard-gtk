@@ -822,32 +822,51 @@ pub fn subscribe_states(
     }
 }
 
-/// 把旧布局里误绑到设备附属实体（如勿扰模式开关）的卡片迁移到主控实体并补齐补充实体
-pub fn migrate_layout(layout: &mut ha::Layout, devices: &[HaDevice]) -> bool {
-    let mut changed = false;
+/// 整个布局与最新设备注册表的同步结果
+pub struct LayoutSync {
+    /// 发生变更的卡片数量
+    pub changed: usize,
+    /// 其中因设备改名而更新标题的卡片数量
+    pub renamed: usize,
+}
+
+/// 按最新设备注册表同步所有布局卡片：设备名称、主控实体、补充实体
+pub fn sync_layout_with_devices(layout: &mut ha::Layout, devices: &[HaDevice]) -> LayoutSync {
+    let mut res = LayoutSync {
+        changed: 0,
+        renamed: 0,
+    };
     for tile in &mut layout.tiles {
         let Some(eid) = tile.entity_id.as_deref() else {
             continue;
         };
-        let Some(dev) = devices
-            .iter()
-            .find(|d| d.id == eid || d.all_entity_ids.iter().any(|x| x == eid))
-        else {
+        let Some(dev) = devices.iter().find(|d| {
+            d.id == eid || d.primary.entity_id == eid || d.all_entity_ids.iter().any(|x| x == eid)
+        }) else {
             continue;
         };
-        if entity_kind(&dev.primary) != Some(tile.kind) {
-            continue;
+        let mut tile_changed = false;
+        if entity_kind(&dev.primary) == Some(tile.kind) {
+            if dev.primary.entity_id != eid {
+                tile.entity_id = Some(dev.primary.entity_id.clone());
+                tile_changed = true;
+            }
+            if !dev.extra_entity_ids.is_empty() && tile.extra_entity_ids != dev.extra_entity_ids {
+                tile.extra_entity_ids = dev.extra_entity_ids.clone();
+                tile_changed = true;
+            }
         }
-        if dev.primary.entity_id != eid {
-            tile.entity_id = Some(dev.primary.entity_id.clone());
-            changed = true;
+        let name = dev.name.trim();
+        if !name.is_empty() && tile.label != name {
+            tile.label = name.to_string();
+            res.renamed += 1;
+            tile_changed = true;
         }
-        if !dev.extra_entity_ids.is_empty() && tile.extra_entity_ids != dev.extra_entity_ids {
-            tile.extra_entity_ids = dev.extra_entity_ids.clone();
-            changed = true;
+        if tile_changed {
+            res.changed += 1;
         }
     }
-    changed
+    res
 }
 
 #[derive(Clone, Debug)]
@@ -1963,7 +1982,7 @@ mod tests {
         old_layout
             .add_entity_tile("switch.plug_mode", ha::TileKind::Socket, "电脑")
             .unwrap();
-        assert!(migrate_layout(&mut old_layout, &devices));
+        assert!(sync_layout_with_devices(&mut old_layout, &devices).changed > 0);
         assert_eq!(
             old_layout.tiles[0].entity_id.as_deref(),
             Some("switch.plug_on")
@@ -1993,6 +2012,48 @@ mod tests {
         assert_eq!(sock.today_kwh, None);
         assert_eq!(sock.month_kwh, None);
         assert!(sock.week_kwh.is_empty());
+    }
+
+    #[test]
+    fn sync_layout_with_devices_updates_all_device_names() {
+        let states = vec![
+            HaEntity {
+                entity_id: "switch.plug_a".into(),
+                state: "on".into(),
+                name: "A".into(),
+                unit: String::new(),
+                attributes: json!({}),
+            },
+            HaEntity {
+                entity_id: "switch.plug_b".into(),
+                state: "off".into(),
+                name: "B".into(),
+                unit: String::new(),
+                attributes: json!({}),
+            },
+        ];
+        let dev_list = json!([
+            {"id":"dev_a","name_by_user":"新名字 A"},
+            {"id":"dev_b","name_by_user":"新名字 B"}
+        ]);
+        let ent_list = json!([
+            {"entity_id":"switch.plug_a","device_id":"dev_a"},
+            {"entity_id":"switch.plug_b","device_id":"dev_b"}
+        ]);
+        let devices = build_devices_from_registry(&dev_list, &ent_list, &states).unwrap();
+        let mut layout = Layout::default();
+        layout
+            .add_entity_tile("switch.plug_a", ha::TileKind::Socket, "旧名字 A")
+            .unwrap();
+        layout
+            .add_entity_tile("switch.plug_b", ha::TileKind::Socket, "旧名字 B")
+            .unwrap();
+        let res = sync_layout_with_devices(&mut layout, &devices);
+        assert_eq!(res.changed, 2);
+        assert_eq!(res.renamed, 2);
+        assert_eq!(layout.tiles[0].label, "新名字 A");
+        assert_eq!(layout.tiles[1].label, "新名字 B");
+        assert_eq!(sync_layout_with_devices(&mut layout, &devices).changed, 0);
     }
 
     #[test]
