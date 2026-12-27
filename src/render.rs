@@ -1380,6 +1380,85 @@ fn draw_left_static(cr: &cairo::Context, g: &Geometry, st: &State, cache: &mut C
 }
 
 /// 左栏动态部分：每秒变化的时钟 + 超宽农历跑马灯
+/// 时钟分段布局：HH / MM / SS 位置由完整字符串锚定，冒号隐藏时数字位置绝不偏移
+struct ClockParts {
+    hh: pango::Layout,
+    mm: pango::Layout,
+    ss: pango::Layout,
+    c1: pango::Layout,
+    c2: pango::Layout,
+    w_total: f64,
+    x_mm: f64,
+    x_ss: f64,
+    x_c1: f64,
+    x_c2: f64,
+}
+
+fn clock_colons_visible(clock_str: &str) -> bool {
+    clock_str
+        .get(6..8)
+        .and_then(|s| s.parse::<u32>().ok())
+        .is_some_and(|sec| sec % 2 == 0)
+}
+
+impl ClockParts {
+    fn new(cr: &cairo::Context, clock_str: &str, size: f64, weight: pango::Weight) -> Self {
+        let full = layout(cr, clock_str, size, weight, UI_FONT);
+        let (w, _) = full.pixel_size();
+        let x_at = |idx: i32| -> f64 { full.index_to_pos(idx).x() as f64 / pango::SCALE as f64 };
+        Self {
+            hh: layout(
+                cr,
+                clock_str.get(0..2).unwrap_or("00"),
+                size,
+                weight,
+                UI_FONT,
+            ),
+            mm: layout(
+                cr,
+                clock_str.get(3..5).unwrap_or("00"),
+                size,
+                weight,
+                UI_FONT,
+            ),
+            ss: layout(
+                cr,
+                clock_str.get(6..8).unwrap_or("00"),
+                size,
+                weight,
+                UI_FONT,
+            ),
+            c1: layout(cr, ":", size, weight, UI_FONT),
+            c2: layout(cr, ":", size, weight, UI_FONT),
+            w_total: w as f64,
+            x_mm: x_at(3),
+            x_ss: x_at(6),
+            x_c1: x_at(2),
+            x_c2: x_at(5),
+        }
+    }
+
+    fn segments(&self, show_colon: bool) -> Vec<(&pango::Layout, f64)> {
+        let mut v = vec![
+            (&self.hh, 0.0),
+            (&self.mm, self.x_mm),
+            (&self.ss, self.x_ss),
+        ];
+        if show_colon {
+            v.push((&self.c1, self.x_c1));
+            v.push((&self.c2, self.x_c2));
+        }
+        v
+    }
+
+    fn draw_show(&self, cr: &cairo::Context, x_left: f64, y_top: f64, show_colon: bool) {
+        for (l, dx) in self.segments(show_colon) {
+            cr.move_to(x_left + dx, y_top);
+            pangocairo::functions::show_layout(cr, l);
+        }
+    }
+}
+
 fn draw_left_dynamic(
     cr: &cairo::Context,
     g: &Geometry,
@@ -1401,16 +1480,17 @@ fn draw_left_dynamic(
     let clock_lift = 2.44 * v;
     let clock_x = x0 + width / 2.0;
     let clock_y = y0 + 0.5 * v + (time_h - 0.5 * v - clock_size * 1.2) / 2.0 - clock_lift;
-    // 主题时钟：clockText 主字 + clockGlow 外辉光（发光强度可调）
+    // 主题时钟：clockText 主字 + clockGlow 外辉光；两个冒号按奇偶秒同步显隐，数字位置固定
     let clock_weight = pango::Weight::Semibold;
-    let l = layout(cr, &st.clock, clock_size, clock_weight, UI_FONT);
-    let (cw, _) = l.pixel_size();
-    let start_x = clock_x - cw as f64 / 2.0;
+    let parts = ClockParts::new(cr, &st.clock, clock_size, clock_weight);
+    let cw = parts.w_total as i32;
+    let start_x = clock_x - parts.w_total / 2.0;
     let gk = glow_k(st);
-    // 时钟柔光光晕：多层字描边后做高斯近似模糊并缓存，呈现柔和外溢而非硬描边圈
+    let show_colon = clock_colons_visible(&st.clock);
     let ckey = format!(
-        "{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}",
         st.clock,
+        show_colon as u8,
         st.theme.id,
         st.glow.as_str(),
         clock_size.round() as i32,
@@ -1425,17 +1505,16 @@ fn draw_left_dynamic(
             .ok()
             .map(|mut surf| {
                 if let Ok(sc) = cairo::Context::new(&surf) {
-                    sc.save().ok();
-                    sc.translate(pad, pad + clock_size * 0.1);
-                    pangocairo::functions::layout_path(&sc, &l);
                     sc.set_line_join(cairo::LineJoin::Round);
-                    set_rgba(&sc, pal.t.clock_glow, 0.55);
-                    sc.set_line_width(clock_size * 0.10);
-                    sc.stroke_preserve().ok();
-                    set_rgba(&sc, pal.t.clock_glow, 0.95);
-                    sc.set_line_width(clock_size * 0.04);
-                    sc.stroke().ok();
-                    sc.restore().ok();
+                    for pass in [(0.55, clock_size * 0.10), (0.95, clock_size * 0.04)] {
+                        for (l, dx) in parts.segments(show_colon) {
+                            sc.move_to(dx + pad, pad + clock_size * 0.1);
+                            pangocairo::functions::layout_path(&sc, l);
+                            set_rgba(&sc, pal.t.clock_glow, pass.0);
+                            sc.set_line_width(pass.1);
+                            sc.stroke().ok();
+                        }
+                    }
                 }
                 let radius = ((clock_size * 0.075 * gk) / 1.7).max(1.0) as usize;
                 blur_argb_premul(&mut surf, radius);
@@ -1456,18 +1535,10 @@ fn draw_left_dynamic(
         cr.paint().ok();
         cr.restore().ok();
     }
-    draw_text_keep_color(
-        cr,
-        &st.clock,
-        clock_x,
-        clock_y,
-        clock_size,
-        pal.t.clock_text.rgb(),
-        1.0,
-        clock_weight,
-        UI_FONT,
-        0.5,
-    );
+    cr.save().ok();
+    set(cr, pal.t.clock_text.rgb(), 1.0);
+    parts.draw_show(cr, start_x, clock_y, show_colon);
+    cr.restore().ok();
 
     // 拖动时跑马灯由 draw_drag_calendar 按拖动偏移重画，这里不重复画在原点
     let dragging = st.cal_drag.as_ref().is_some_and(|d| d.active);
@@ -3270,6 +3341,14 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clock_colons_alternate_by_second() {
+        assert!(super::clock_colons_visible("12:34:00"));
+        assert!(!super::clock_colons_visible("12:34:01"));
+        assert!(super::clock_colons_visible("12:34:02"));
+        assert!(!super::clock_colons_visible("12:34:03"));
+    }
+
     #[test]
     fn blur_argb_is_symmetric_and_preserves_energy_away_from_edges() {
         let mut s = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 64, 64).unwrap();
