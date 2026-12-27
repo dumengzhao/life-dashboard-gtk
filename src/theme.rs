@@ -17,16 +17,6 @@ impl Rgba {
     }
 }
 
-/// 主题专属视觉特效类型（对应配色方案 HTML 中的 fxClass）
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FxKind {
-    None,
-    Scanlines,
-    Holo,
-    Crimson,
-    Guochao,
-}
-
 /// 发光强度档位（对应 HTML「发光强度」：护眼微光 / 标准炫酷 / 高能赛博）
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GlowLevel {
@@ -258,7 +248,6 @@ pub struct Theme {
     pub id: &'static str,
     pub name: &'static str,
     pub en: &'static str,
-    pub fx: FxKind,
     raw: RawTokens,
     cache: std::sync::OnceLock<ThemeTokens>,
 }
@@ -274,7 +263,6 @@ pub static NIGHTCITY: Theme = Theme {
     id: "nightcity",
     name: "夜之城 2077",
     en: "Night City HUD",
-    fx: FxKind::Scanlines,
     raw: RawTokens {
         bg_start: "#06070C",
         bg_mid: "#0C0F1A",
@@ -332,7 +320,6 @@ pub static HOLO: Theme = Theme {
     id: "holo",
     name: "全息幻彩",
     en: "Holo Prism",
-    fx: FxKind::Holo,
     raw: RawTokens {
         bg_start: "#060817",
         bg_mid: "#100D2A",
@@ -390,7 +377,6 @@ pub static CRIMSON: Theme = Theme {
     id: "crimson",
     name: "血月赤刃",
     en: "Crimson Katana",
-    fx: FxKind::Crimson,
     raw: RawTokens {
         bg_start: "#060407",
         bg_mid: "#110509",
@@ -448,7 +434,6 @@ pub static GUOCHAO: Theme = Theme {
     id: "guochao",
     name: "赛博山海",
     en: "Cyber Guochao",
-    fx: FxKind::Guochao,
     raw: RawTokens {
         bg_start: "#060C12",
         bg_mid: "#0A1721",
@@ -506,7 +491,6 @@ pub static AURORA: Theme = Theme {
     id: "aurora",
     name: "极光终端",
     en: "Aurora Matrix",
-    fx: FxKind::None,
     raw: RawTokens {
         bg_start: "#050D0D",
         bg_mid: "#07171C",
@@ -564,7 +548,6 @@ pub static MECHA: Theme = Theme {
     id: "mecha",
     name: "熔岩机甲",
     en: "Mecha Amber",
-    fx: FxKind::None,
     raw: RawTokens {
         bg_start: "#0C0807",
         bg_mid: "#180D09",
@@ -622,7 +605,6 @@ pub static ARC: Theme = Theme {
     id: "arc",
     name: "雷霆冰蓝",
     en: "Arc Reactor",
-    fx: FxKind::None,
     raw: RawTokens {
         bg_start: "#030816",
         bg_mid: "#071530",
@@ -680,7 +662,6 @@ pub static SUNSET: Theme = Theme {
     id: "sunset",
     name: "落日蒸汽波",
     en: "Sunset Overdrive",
-    fx: FxKind::None,
     raw: RawTokens {
         bg_start: "#0D0920",
         bg_mid: "#1C0E2E",
@@ -738,7 +719,6 @@ pub static OBSIDIAN: Theme = Theme {
     id: "obsidian",
     name: "黑金奢华",
     en: "Obsidian Gold",
-    fx: FxKind::None,
     raw: RawTokens {
         bg_start: "#08080A",
         bg_mid: "#121216",
@@ -796,7 +776,6 @@ pub static ACID: Theme = Theme {
     id: "acid",
     name: "酸性初号机",
     en: "Acid Biohazard",
-    fx: FxKind::None,
     raw: RawTokens {
         bg_start: "#0A0614",
         bg_mid: "#120A22",
@@ -853,6 +832,12 @@ pub static THEMES: &[&Theme] = &[
     &NIGHTCITY, &HOLO, &CRIMSON, &GUOCHAO, &AURORA, &MECHA, &ARC, &SUNSET, &OBSIDIAN, &ACID,
 ];
 
+/// 下一套主题（循环轮换）
+pub fn next(cur: &Theme) -> &'static Theme {
+    let idx = THEMES.iter().position(|t| t.id == cur.id).unwrap_or(0);
+    THEMES[(idx + 1) % THEMES.len()]
+}
+
 pub fn by_id(id: &str) -> &'static Theme {
     THEMES
         .iter()
@@ -878,6 +863,16 @@ mod tests {
     }
 
     #[test]
+    fn theme_next_cycles_all_ten() {
+        let mut cur: &'static Theme = &NIGHTCITY;
+        for expected in THEMES.iter().cycle().skip(1).take(THEMES.len()) {
+            cur = next(cur);
+            assert_eq!(cur.id, expected.id);
+        }
+        assert_eq!(cur.id, NIGHTCITY.id);
+    }
+
+    #[test]
     fn all_ten_themes_complete_and_unique() {
         assert_eq!(THEMES.len(), 10);
         let mut ids = std::collections::HashSet::new();
@@ -888,8 +883,6 @@ mod tests {
             assert!(tk.bg_mid.a > 0.9);
             assert!(tk.primary.a > 0.9);
         }
-        assert_eq!(by_id("holo").fx, FxKind::Holo);
-        assert_eq!(by_id("nightcity").fx, FxKind::Scanlines);
         assert_eq!(by_id("unknown").id, "nightcity");
     }
 

@@ -31,8 +31,9 @@ pub(crate) struct TrayPrefs {
     pub startup_full: bool,
     pub theme_id: &'static str,
     pub glow: theme::GlowLevel,
-    pub fx_on: bool,
     pub grid_on: bool,
+    pub theme_auto: bool,
+    pub theme_auto_secs: u64,
 }
 
 impl TrayPrefs {
@@ -44,8 +45,9 @@ impl TrayPrefs {
             startup_full: s.startup_full,
             theme_id: s.theme.id,
             glow: s.glow,
-            fx_on: s.fx_on,
             grid_on: s.grid_on,
+            theme_auto: s.theme_auto,
+            theme_auto_secs: s.theme_interval_secs,
         }
     }
 }
@@ -112,10 +114,11 @@ pub struct State {
     pub theme: &'static theme::Theme,
     /// 发光强度档位
     pub glow: theme::GlowLevel,
-    /// 动态特效开关
-    pub fx_on: bool,
     /// 透视网格开关
     pub grid_on: bool,
+    pub theme_auto: bool,
+    pub theme_interval_secs: u64,
+    pub theme_auto_since: Instant,
     pub theme_menu_open: bool,
     pub theme_menu_hover: usize,
     pub theme_hover_btn: bool,
@@ -138,6 +141,7 @@ pub struct State {
     /// 最近一次只读轮询错误（用于避免重复刷日志）
     pub ha_last_err: Option<String>,
     /// 主线程消息发送器（用于自清洁按钮异步调用后刷新状态）
+    pub ha_ws_connected: bool,
     pub ha_tx: Option<glib::Sender<Msg>>,
 }
 
@@ -152,8 +156,9 @@ pub enum TrayCmd {
     ThemeDark,
     Theme(&'static theme::Theme),
     Glow(theme::GlowLevel),
-    ToggleFx,
     ToggleGrid,
+    ToggleThemeAuto,
+    ThemeInterval(u64),
     Refresh,
     Settings,
     /// 打开智能家居设置（温湿度计选择 + 拖动布局）
@@ -181,6 +186,7 @@ pub enum Msg {
     HaEntityUpdate(ha_api::HaEntity),
     /// WebSocket 订阅成功/重连成功，触发一次全量兜底刷新
     HaWsConnected,
+    HaWsDisconnected,
     /// 插座用电量统计结果
     HaSocketStats(Vec<(String, Result<ha_api::EnergyStats, String>)>),
     Update(UptEvent),
@@ -220,6 +226,7 @@ fn theme_menu_press(
         if let Some(th) = theme::THEMES.get(idx) {
             let mut s = st.borrow_mut();
             s.theme = th;
+            s.theme_auto_since = Instant::now();
             s.theme_menu_open = false;
             s.theme_menu_hover = usize::MAX;
             save_theme(&s);
@@ -258,43 +265,101 @@ fn save_startup_full(on: bool) {
     let _ = std::fs::write(startup_pref_path(), if on { "1" } else { "0" });
 }
 
-fn load_theme_prefs() -> (
-    bool,
-    bool,
-    theme::GlowLevel,
-    bool,
-    bool,
-    Option<&'static theme::Theme>,
-) {
-    let Ok(txt) = std::fs::read_to_string(theme_path()) else {
-        return (false, false, theme::GlowLevel::Normal, true, true, None);
-    };
+#[derive(Clone, Copy)]
+struct ThemePrefsFile {
+    dark: bool,
+    manual: bool,
+    glow: theme::GlowLevel,
+    grid_on: bool,
+    theme: Option<&'static theme::Theme>,
+    theme_auto: bool,
+    theme_auto_secs: u64,
+}
+
+impl Default for ThemePrefsFile {
+    fn default() -> Self {
+        Self {
+            dark: false,
+            manual: false,
+            glow: theme::GlowLevel::Normal,
+            grid_on: true,
+            theme: None,
+            theme_auto: false,
+            theme_auto_secs: 60,
+        }
+    }
+}
+
+/// 解析 theme 配置文件；兼容旧 5 字段与旧 6 字段（含已移除的动态特效项）格式
+fn parse_theme_prefs(txt: &str) -> ThemePrefsFile {
     let parts: Vec<&str> = txt.split_whitespace().collect();
-    let dark = parts.first().is_some_and(|v| *v == "1");
-    let manual = parts.get(1).is_some_and(|v| *v == "1");
-    let glow = parts
-        .get(3)
-        .map(|g| theme::GlowLevel::from_str(g))
-        .unwrap_or(theme::GlowLevel::Normal);
-    let fx_on = parts.get(4).is_none_or(|v| *v != "0");
-    let grid_on = parts.get(5).is_none_or(|v| *v != "0");
-    let th = parts.get(2).map(|id| theme::by_id(id));
-    (dark, manual, glow, fx_on, grid_on, th)
+    if parts.is_empty() {
+        return ThemePrefsFile::default();
+    }
+    let mut p = ThemePrefsFile {
+        dark: parts.first().is_some_and(|v| *v == "1"),
+        manual: parts.get(1).is_some_and(|v| *v == "1"),
+        glow: parts
+            .get(3)
+            .map(|g| theme::GlowLevel::from_str(g))
+            .unwrap_or(theme::GlowLevel::Normal),
+        theme: parts.get(2).map(|id| theme::by_id(id)),
+        ..ThemePrefsFile::default()
+    };
+    match parts.len() {
+        6 => {
+            p.grid_on = parts.get(5).is_none_or(|v| *v != "0");
+        }
+        n if n >= 7 => {
+            p.grid_on = parts.get(4).is_none_or(|v| *v != "0");
+            p.theme_auto = parts.get(5).is_some_and(|v| *v == "1");
+            p.theme_auto_secs = parts
+                .get(6)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(60)
+                .clamp(5, 86400);
+        }
+        _ => {
+            p.grid_on = parts.get(4).is_none_or(|v| *v != "0");
+        }
+    }
+    p
+}
+
+fn load_theme_prefs() -> ThemePrefsFile {
+    std::fs::read_to_string(theme_path())
+        .ok()
+        .map(|s| parse_theme_prefs(&s))
+        .unwrap_or_default()
 }
 
 fn save_theme(s: &State) {
     let _ = std::fs::write(
         theme_path(),
         format!(
-            "{} {} {} {} {} {}",
+            "{} {} {} {} {} {} {}",
             s.theme_dark as u8,
             s.manual as u8,
             s.theme.id,
             s.glow.as_str(),
-            s.fx_on as u8,
-            s.grid_on as u8
+            s.grid_on as u8,
+            s.theme_auto as u8,
+            s.theme_interval_secs
         ),
     );
+}
+
+fn cli_theme_interval(args: &[String]) -> Option<u64> {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--theme-interval" {
+            return it
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|v| v.clamp(5, 86400));
+        }
+    }
+    None
 }
 
 fn cli_glow(args: &[String]) -> Option<theme::GlowLevel> {
@@ -400,7 +465,8 @@ fn make_state() -> State {
     let (y, m, d, hh) = (now.year(), now.month(), now.day_of_month(), now.hour());
     let auto_dark = !(6..20).contains(&hh);
     let has_cfg = std::fs::read_to_string(theme_path()).is_ok();
-    let (ld, lm, glow, fx_on, grid_on, saved_theme) = load_theme_prefs();
+    let tp = load_theme_prefs();
+    let (ld, lm, glow, grid_on) = (tp.dark, tp.manual, tp.glow, tp.grid_on);
     let (mut dark, manual) = if has_cfg {
         (ld, lm)
     } else {
@@ -435,11 +501,14 @@ fn make_state() -> State {
         upd_busy: false,
         upd_release: None,
         theme: cli_theme(&std::env::args().collect::<Vec<_>>())
-            .or(saved_theme)
+            .or(tp.theme)
             .unwrap_or(theme::THEMES[0]),
         glow: cli_glow(&std::env::args().collect::<Vec<_>>()).unwrap_or(glow),
-        fx_on: fx_on && !std::env::args().any(|a| a == "--no-fx"),
         grid_on,
+        theme_auto: tp.theme_auto,
+        theme_interval_secs: cli_theme_interval(&std::env::args().collect::<Vec<_>>())
+            .unwrap_or(tp.theme_auto_secs),
+        theme_auto_since: Instant::now(),
         theme_menu_open: std::env::args().any(|a| a == "--theme-menu"),
         theme_menu_hover: usize::MAX,
         theme_hover_btn: false,
@@ -453,6 +522,7 @@ fn make_state() -> State {
         ha_cfg: config::HaCfg::load(),
         ha_entities: HashMap::new(),
         ha_last_err: None,
+        ha_ws_connected: false,
         ha_tx: None,
     }
 }
@@ -711,8 +781,9 @@ fn sync_tray(
             t.startup_full = prefs.startup_full;
             t.theme_id = prefs.theme_id;
             t.glow = prefs.glow;
-            t.fx_on = prefs.fx_on;
             t.grid_on = prefs.grid_on;
+            t.theme_auto = prefs.theme_auto;
+            t.theme_auto_secs = prefs.theme_auto_secs;
         });
     }
 }
@@ -877,6 +948,7 @@ fn spawn_ha_ws(tx: glib::Sender<Msg>, gen: Arc<std::sync::atomic::AtomicU64>, cf
     std::thread::spawn(move || {
         let tx_state = tx.clone();
         let tx_conn = tx.clone();
+        let tx_err = tx.clone();
         ha_api::subscribe_states(
             &cfg,
             &gen,
@@ -887,7 +959,10 @@ fn spawn_ha_ws(tx: glib::Sender<Msg>, gen: Arc<std::sync::atomic::AtomicU64>, cf
             &mut || {
                 let _ = tx_conn.send(Msg::HaWsConnected);
             },
-            &mut |err| eprintln!("[ha] WebSocket：{err}"),
+            &mut |err| {
+                eprintln!("[ha] WebSocket：{err}");
+                let _ = tx_err.send(Msg::HaWsDisconnected);
+            },
         );
     });
 }
@@ -918,11 +993,7 @@ fn request_socket_stats(
     let tx = tx.clone();
     let busy = busy.clone();
     std::thread::spawn(move || {
-        let mut out = Vec::with_capacity(targets.len());
-        for (tile_id, eid, hourly) in targets {
-            let res = ha_api::fetch_socket_energy(&cfg, &eid, hourly);
-            out.push((tile_id, res));
-        }
+        let out = ha_api::fetch_socket_energy_batch(&cfg, &targets);
         busy.store(false, Ordering::SeqCst);
         let _ = tx.send(Msg::HaSocketStats(out));
     });
@@ -1872,6 +1943,16 @@ fn tick(
     }
     s.prev_auto = desired;
 
+    // 主题自动切换：按设定间隔循环轮换 10 套配色
+    if s.theme_auto
+        && s.theme_auto_since.elapsed()
+            >= Duration::from_secs(s.theme_interval_secs.clamp(5, 86400))
+    {
+        s.theme = theme::next(s.theme);
+        s.theme_auto_since = Instant::now();
+        save_theme(&s);
+    }
+
     if s.selected.is_some() && Instant::now() >= s.selected_until {
         s.selected = None;
     }
@@ -2529,8 +2610,12 @@ fn main() {
         let g2 = ha_gen.clone();
         let st2 = st.clone();
         glib::timeout_add_seconds_local(30, move || {
-            let cfg = st2.borrow().ha_cfg.clone();
-            if ha_api::configured(&cfg) {
+            let (cfg, ws_on) = {
+                let s = st2.borrow();
+                (s.ha_cfg.clone(), s.ha_ws_connected)
+            };
+            // WebSocket 实时订阅在线时不做全量 /api/states 轮询，仅离线/断线时兜底
+            if !ws_on && ha_api::configured(&cfg) {
                 request_ha_states(&tx2, &b2, &g2, cfg, false);
             }
             glib::ControlFlow::Continue
@@ -2618,6 +2703,8 @@ fn main() {
             let mut settings_token: Option<String> = None;
             let mut want_ha_settings = false;
             let mut ha_settings_token: Option<String> = None;
+            // 重绘范围：2 = 全窗，1 = 智能家居区 + 右上温湿度，0 = 无需重绘
+            let mut redraw_mode = 2u8;
             match msg {
                 Msg::Weather(w) => {
                     // Some = 新数据；None = 配置变更后清空
@@ -2709,8 +2796,10 @@ fn main() {
                         }
                     } else if enabled {
                         // 布局/绑定变化：先用缓存实体刷新展示，并立即再拉一次最新状态
-                        let cached = s.ha_entities.clone();
-                        ha_api::apply_map_to_demo(&mut s.ha, &cached);
+                        {
+                            let sm = &mut *s;
+                            ha_api::apply_map_to_demo(&mut sm.ha, &sm.ha_entities);
+                        }
                         request_ha_states(&tx4, &habusy4, &hagen4, cfg.clone(), true);
                     }
                     sync_indoor_from_ha(&mut s);
@@ -2723,19 +2812,40 @@ fn main() {
                 },
                 Msg::HaEntityUpdate(entity) => {
                     if ha_api::configured(&s.ha_cfg) {
-                        s.ha_entities.insert(entity.entity_id.clone(), entity);
-                        let cached = s.ha_entities.clone();
-                        ha_api::apply_map_to_demo(&mut s.ha, &cached);
-                        sync_indoor_from_ha(&mut s);
+                        let eid = entity.entity_id.as_str();
+                        // 只处理面板卡片绑定的实体；无关传感器事件不重映射、不重绘
+                        let relevant = s.ha.layout.tiles.iter().any(|t| {
+                            t.entity_id.as_deref() == Some(eid)
+                                || t.extra_entity_ids.iter().any(|x| x == eid)
+                        });
+                        if relevant {
+                            s.ha_entities.insert(entity.entity_id.clone(), entity);
+                            let sm = &mut *s;
+                            ha_api::apply_map_to_demo(&mut sm.ha, &sm.ha_entities);
+                            sync_indoor_from_ha(&mut s);
+                            redraw_mode = 1;
+                        } else {
+                            redraw_mode = 0;
+                        }
                     }
                 }
                 Msg::HaWsConnected => {
+                    s.ha_ws_connected = true;
                     if ha_api::configured(&s.ha_cfg) {
                         // 订阅成功/重连后做一次全量刷新，补齐断线期间漏掉的事件
                         request_ha_states(&tx4, &habusy4, &hagen4, s.ha_cfg.clone(), true);
                     }
+                    redraw_mode = 1;
+                }
+                Msg::HaWsDisconnected => {
+                    s.ha_ws_connected = false;
+                    redraw_mode = 0;
+                    if ha_api::configured(&s.ha_cfg) {
+                        request_ha_states(&tx4, &habusy4, &hagen4, s.ha_cfg.clone(), false);
+                    }
                 }
                 Msg::HaSocketStats(list) => {
+                    redraw_mode = 1;
                     for (tile_id, res) in list {
                         match res {
                             Ok(stats) => {
@@ -2769,8 +2879,10 @@ fn main() {
                             .into_iter()
                             .map(|e| (e.entity_id.clone(), e))
                             .collect();
-                        let cached = s.ha_entities.clone();
-                        ha_api::apply_map_to_demo(&mut s.ha, &cached);
+                        {
+                            let sm = &mut *s;
+                            ha_api::apply_map_to_demo(&mut sm.ha, &sm.ha_entities);
+                        }
                         sync_indoor_from_ha(&mut s);
                     }
                     Err(e)
@@ -2788,6 +2900,7 @@ fn main() {
                         let _ = entities;
                     }
                     Ok(entities) => {
+                        redraw_mode = 1;
                         if s.ha_last_err.is_some() {
                             eprintln!("[ha] 只读轮询恢复");
                         }
@@ -2796,11 +2909,14 @@ fn main() {
                             .into_iter()
                             .map(|e| (e.entity_id.clone(), e))
                             .collect();
-                        let cached = s.ha_entities.clone();
-                        ha_api::apply_map_to_demo(&mut s.ha, &cached);
+                        {
+                            let sm = &mut *s;
+                            ha_api::apply_map_to_demo(&mut sm.ha, &sm.ha_entities);
+                        }
                         sync_indoor_from_ha(&mut s);
                     }
                     Err(e) => {
+                        redraw_mode = 0;
                         // 仅只读轮询失败：保留旧数据，错误变化时才记日志
                         if s.ha_last_err.as_deref() != Some(e.as_str()) {
                             eprintln!("[ha] 只读轮询失败：{e}");
@@ -2891,18 +3007,25 @@ fn main() {
                     }
                     TrayCmd::Theme(t) => {
                         s.theme = t;
+                        s.theme_auto_since = Instant::now();
                         save_theme(&s);
                     }
                     TrayCmd::Glow(g) => {
                         s.glow = g;
                         save_theme(&s);
                     }
-                    TrayCmd::ToggleFx => {
-                        s.fx_on = !s.fx_on;
-                        save_theme(&s);
-                    }
                     TrayCmd::ToggleGrid => {
                         s.grid_on = !s.grid_on;
+                        save_theme(&s);
+                    }
+                    TrayCmd::ToggleThemeAuto => {
+                        s.theme_auto = !s.theme_auto;
+                        s.theme_auto_since = Instant::now();
+                        save_theme(&s);
+                    }
+                    TrayCmd::ThemeInterval(sec) => {
+                        s.theme_interval_secs = sec.clamp(5, 86400);
+                        s.theme_auto_since = Instant::now();
                         save_theme(&s);
                     }
                     TrayCmd::Refresh => {
@@ -3004,7 +3127,22 @@ fn main() {
             }
             sync_tray(&tray_h4, &tray_last4, prefs);
             sync_tray_update(&tray_h4, &upd_last4, &upd_label, upd_ready, upd_busy);
-            area2.queue_draw();
+            match redraw_mode {
+                0 => {}
+                1 => {
+                    let a = area2.allocation();
+                    let (w, h) = (a.width(), a.height());
+                    let g = render::geometry(w, h);
+                    queue_ha_redraw(&area2, w, h, &g);
+                    area2.queue_draw_area(
+                        (g.rx + 40.3 * g.u) as i32,
+                        g.ry as i32,
+                        (g.rw - 40.3 * g.u) as i32 + 2,
+                        (20.0 * g.v) as i32 + 2,
+                    );
+                }
+                _ => area2.queue_draw(),
+            }
             glib::ControlFlow::Continue
         });
     }
@@ -3047,12 +3185,9 @@ fn main() {
                         s.anim += ANIM_STEP;
                     }
                     1
-                } else if s.fx_on && s.theme.fx == theme::FxKind::Holo {
+                } else if s.cyber || s.needs_anim {
                     s.anim += ANIM_STEP;
-                    1
-                } else if s.fx_on {
-                    s.anim += ANIM_STEP;
-                    4
+                    3
                 } else if s.needs_anim {
                     s.anim += ANIM_STEP;
                     2
@@ -3062,21 +3197,10 @@ fn main() {
             };
             match mode {
                 1 => area.queue_draw(),
-                2 => {
+                3 => {
                     let a = area.allocation();
                     let g = render::geometry(a.width(), a.height());
-                    area.queue_draw_area(
-                        g.rx as i32,
-                        g.ry as i32,
-                        (39.9 * g.u) as i32 + 2,
-                        g.rh as i32,
-                    );
-                }
-                4 => {
-                    let a = area.allocation();
-                    let g = render::geometry(a.width(), a.height());
-                    let need_marquee = st.borrow().needs_anim;
-                    if need_marquee {
+                    if st.borrow().needs_anim {
                         area.queue_draw_area(
                             g.rx as i32,
                             g.ry as i32,
@@ -3084,22 +3208,11 @@ fn main() {
                             g.rh as i32,
                         );
                     } else {
-                        // 时钟与光晕区（底部控制在 12.4u 内，与光晕半径匹配）
                         area.queue_draw_area(
                             g.rx as i32,
                             g.ry as i32,
                             (39.9 * g.u) as i32 + 2,
                             (12.4 * g.u) as i32 + 2,
-                        );
-                        // 底部两枚 HUD 角标小块区域
-                        let by = (g.ry + g.rh - 5.0 * g.u) as i32;
-                        let bh = (5.0 * g.u) as i32 + 2;
-                        area.queue_draw_area(g.rx as i32, by, (5.0 * g.u) as i32 + 2, bh);
-                        area.queue_draw_area(
-                            (g.rx + 39.9 * g.u - 5.0 * g.u) as i32,
-                            by,
-                            (5.0 * g.u) as i32 + 2,
-                            bh,
                         );
                     }
                     area.queue_draw_area(

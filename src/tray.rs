@@ -15,8 +15,9 @@ pub struct LifeTray {
     pub startup_full: bool,
     pub theme_id: &'static str,
     pub glow: theme::GlowLevel,
-    pub fx_on: bool,
     pub grid_on: bool,
+    pub theme_auto: bool,
+    pub theme_auto_secs: u64,
     pub update_label: String,
     pub update_ready: bool,
     pub update_busy: bool,
@@ -146,8 +147,22 @@ impl Tray for LifeTray {
                 .collect(),
                 ..Default::default()
             }),
-            LifeTray::check("动态特效", self.fx_on, TrayCmd::ToggleFx),
             LifeTray::check("透视网格", self.grid_on, TrayCmd::ToggleGrid),
+            LifeTray::check("主题自动切换", self.theme_auto, TrayCmd::ToggleThemeAuto),
+            MenuItem::SubMenu(SubMenu {
+                label: format!("自动切换间隔（{}秒）", self.theme_auto_secs),
+                submenu: [15u64, 30, 60, 120, 300, 600]
+                    .into_iter()
+                    .map(|sec| {
+                        LifeTray::check(
+                            &format!("{sec}秒"),
+                            self.theme_auto_secs == sec,
+                            TrayCmd::ThemeInterval(sec),
+                        )
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
             MenuItem::Separator,
             MenuItem::Standard(StandardItem {
                 label: "立即刷新数据".into(),
@@ -196,8 +211,9 @@ pub fn spawn(tx: glib::Sender<Msg>, p: TrayPrefs) -> Option<Handle<LifeTray>> {
         startup_full: p.startup_full,
         theme_id: p.theme_id,
         glow: p.glow,
-        fx_on: p.fx_on,
         grid_on: p.grid_on,
+        theme_auto: p.theme_auto,
+        theme_auto_secs: p.theme_auto_secs,
         update_label: "检查更新".into(),
         update_ready: false,
         update_busy: false,

@@ -877,61 +877,15 @@ pub struct EnergyStats {
     pub week_labels: Vec<String>,
 }
 
-/// 通过 HA 统计接口获取插座今日/近一月/最近一周用电量。
-/// hourly_power=true 时对功率实体（W）按小时均值积分成 kWh；否则读取电量实体的日 change。
-pub fn fetch_socket_energy(
-    cfg: &HaCfg,
-    entity_id: &str,
-    hourly_power: bool,
-) -> Result<EnergyStats, String> {
-    use gtk::glib::DateTime;
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let today_dt = DateTime::now_local().map_err(|_| "获取本地时间失败".to_string())?;
-    let today_key = today_dt
-        .format("%Y-%m-%d")
-        .map_err(|_| "格式化本地日期失败".to_string())?
-        .to_string();
-    let iso_fmt = "%Y-%m-%dT%H:%M:%S+00:00";
-    let start = DateTime::from_unix_utc(now_secs - 33 * 86400)
-        .and_then(|d| d.format(iso_fmt))
-        .map_err(|_| "格式化统计开始时间失败".to_string())?
-        .to_string();
-    let end = DateTime::from_unix_utc(now_secs + 7200)
-        .and_then(|d| d.format(iso_fmt))
-        .map_err(|_| "格式化统计结束时间失败".to_string())?
-        .to_string();
-    let mut ws = ws_connect_auth(cfg)?;
-    let payload = if hourly_power {
-        serde_json::json!({
-            "id": 1,
-            "type": "recorder/statistics_during_period",
-            "start_time": start,
-            "end_time": end,
-            "statistic_ids": [entity_id],
-            "period": "hour",
-            "types": ["mean"]
-        })
-    } else {
-        serde_json::json!({
-            "id": 1,
-            "type": "recorder/statistics_during_period",
-            "start_time": start,
-            "end_time": end,
-            "statistic_ids": [entity_id],
-            "period": "day",
-            "types": ["change"]
-        })
-    };
+/// 在已连接的 WS 上执行一次 JSON-RPC 查询并等待对应 id 的结果
+fn ws_query_value(ws: &mut Ws, id: u64, payload: Value) -> Result<Value, String> {
     ws.send(Message::Text(payload.to_string()))
         .map_err(|e| format!("发送 HA 统计查询失败：{e}"))?;
-    let result = loop {
-        let v = ws_read_json(&mut ws)?;
-        if v.get("id").and_then(Value::as_u64) == Some(1) {
+    loop {
+        let v = ws_read_json(ws)?;
+        if v.get("id").and_then(Value::as_u64) == Some(id) {
             if v.get("success").and_then(Value::as_bool) == Some(true) {
-                break v.get("result").cloned().unwrap_or(Value::Null);
+                return Ok(v.get("result").cloned().unwrap_or(Value::Null));
             }
             let msg = v
                 .get("error")
@@ -940,43 +894,16 @@ pub fn fetch_socket_energy(
                 .unwrap_or("未知错误");
             return Err(format!("HA 统计查询失败：{msg}"));
         }
-    };
-    let _ = ws.close(None);
-    let mut by_day: HashMap<String, f64> = HashMap::new();
-    if let Some(arr) = result.get(entity_id).and_then(Value::as_array) {
-        for b in arr {
-            let Some(start_ms) = b
-                .get("start")
-                .and_then(Value::as_i64)
-                .or_else(|| b.get("start").and_then(Value::as_f64).map(|v| v as i64))
-            else {
-                continue;
-            };
-            let Ok(dt) = DateTime::from_unix_local(start_ms / 1000) else {
-                continue;
-            };
-            let Ok(key) = dt.format("%Y-%m-%d") else {
-                continue;
-            };
-            let key = key.to_string();
-            if hourly_power {
-                let mean = b
-                    .get("mean")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0)
-                    .max(0.0);
-                *by_day.entry(key).or_insert(0.0) += mean / 1000.0;
-            } else {
-                let change = b
-                    .get("change")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0)
-                    .max(0.0);
-                by_day.insert(key, change);
-            }
-        }
     }
-    let today_kwh = by_day.get(&today_key).copied().unwrap_or(0.0);
+}
+
+/// 把「日期 -> 当日 kWh」汇总为 今日 / 近一月 / 近 7 天柱图（与原单设备逻辑完全一致）
+fn aggregate_socket_days(
+    by_day: &HashMap<String, f64>,
+    today_dt: &gtk::glib::DateTime,
+    today_key: &str,
+) -> Result<EnergyStats, String> {
+    let today_kwh = by_day.get(today_key).copied().unwrap_or(0.0);
     let month_kwh = by_day.values().sum::<f64>();
     let names = ["一", "二", "三", "四", "五", "六", "日"];
     let mut week_kwh = Vec::with_capacity(7);
@@ -1004,6 +931,221 @@ pub fn fetch_socket_energy(
         week_kwh,
         week_labels,
     })
+}
+
+/// 批量获取多个插座的用电统计：全程复用一条 WS 连接，按实体批量查询并按类型合并时间窗。
+/// 功率实体：近 8 天小时均值（精确算今日与近 7 天柱图）+ 近 33 天日均值×24h（算月累计，免拉 33 天全部小时点）。
+/// 电量实体：近 33 天日 change。
+pub fn fetch_socket_energy_batch(
+    cfg: &HaCfg,
+    targets: &[(String, String, bool)],
+) -> Vec<(String, Result<EnergyStats, String>)> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let mut ws = match ws_connect_auth(cfg) {
+        Ok(w) => w,
+        Err(e) => {
+            return targets
+                .iter()
+                .map(|(tid, _, _)| (tid.clone(), Err(e.clone())))
+                .collect()
+        }
+    };
+
+    use gtk::glib::DateTime;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let today_dt = match DateTime::now_local() {
+        Ok(d) => d,
+        Err(_) => {
+            return targets
+                .iter()
+                .map(|(tid, _, _)| (tid.clone(), Err("获取本地时间失败".into())))
+                .collect()
+        }
+    };
+    let today_key = match today_dt.format("%Y-%m-%d") {
+        Ok(k) => k.to_string(),
+        Err(_) => {
+            return targets
+                .iter()
+                .map(|(tid, _, _)| (tid.clone(), Err("格式化日期失败".into())))
+                .collect()
+        }
+    };
+    let iso_fmt = "%Y-%m-%dT%H:%M:%S+00:00";
+    let fmt_t = |t: i64| -> Result<String, String> {
+        DateTime::from_unix_utc(t)
+            .and_then(|d| d.format(iso_fmt))
+            .map(|s| s.to_string())
+            .map_err(|_| "格式化时间失败".to_string())
+    };
+    let (Ok(start_33), Ok(start_8), Ok(end_t)) = (
+        fmt_t(now_secs - 33 * 86400),
+        fmt_t(now_secs - 8 * 86400),
+        fmt_t(now_secs + 7200),
+    ) else {
+        let _ = ws.close(None);
+        return targets
+            .iter()
+            .map(|(tid, _, _)| (tid.clone(), Err("格式化统计时间失败".into())))
+            .collect();
+    };
+
+    let mut results: HashMap<String, Result<EnergyStats, String>> = HashMap::new();
+
+    // 功率实体组：批量两条查询（hour 近 8 天 + day 近 33 天）
+    let power_eids: Vec<String> = {
+        let mut seen = Vec::new();
+        for (_, eid, hourly) in targets {
+            if *hourly && !seen.contains(eid) {
+                seen.push(eid.clone());
+            }
+        }
+        seen
+    };
+    if !power_eids.is_empty() {
+        let q_hour = serde_json::json!({
+            "id": 101,
+            "type": "recorder/statistics_during_period",
+            "start_time": start_8,
+            "end_time": end_t,
+            "statistic_ids": power_eids,
+            "period": "hour",
+            "types": ["mean"]
+        });
+        let q_day = serde_json::json!({
+            "id": 102,
+            "type": "recorder/statistics_during_period",
+            "start_time": start_33,
+            "end_time": end_t,
+            "statistic_ids": power_eids,
+            "period": "day",
+            "types": ["mean"]
+        });
+        let res_hour = ws_query_value(&mut ws, 101, q_hour);
+        let res_day = ws_query_value(&mut ws, 102, q_day);
+        match (res_hour, res_day) {
+            (Ok(hour_res), Ok(day_res)) => {
+                for eid in &power_eids {
+                    let mut by_day: HashMap<String, f64> = HashMap::new();
+                    // 先用日统计算月累计（日均 W × 24h / 1000 = 当日 kWh）
+                    if let Some(arr) = day_res.get(eid).and_then(Value::as_array) {
+                        for b in arr {
+                            if let Some(k) = stats_bucket_day_key(b) {
+                                let mean = b
+                                    .get("mean")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.0)
+                                    .max(0.0);
+                                *by_day.entry(k).or_insert(0.0) += mean * 24.0 / 1000.0;
+                            }
+                        }
+                    }
+                    // 再用近 8 天逐小时均值覆盖近期日期，保证今日未结束时段与近 7 天柱图精确
+                    if let Some(arr) = hour_res.get(eid).and_then(Value::as_array) {
+                        let mut recent: HashMap<String, f64> = HashMap::new();
+                        for b in arr {
+                            if let Some(k) = stats_bucket_day_key(b) {
+                                let mean = b
+                                    .get("mean")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.0)
+                                    .max(0.0);
+                                *recent.entry(k).or_insert(0.0) += mean / 1000.0;
+                            }
+                        }
+                        for (k, v) in recent {
+                            by_day.insert(k, v);
+                        }
+                    }
+                    results.insert(
+                        eid.clone(),
+                        aggregate_socket_days(&by_day, &today_dt, &today_key),
+                    );
+                }
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                for eid in &power_eids {
+                    results.insert(eid.clone(), Err(e.clone()));
+                }
+            }
+        }
+    }
+
+    // 电量实体组：批量一条查询（day change）
+    let energy_eids: Vec<String> = {
+        let mut seen = Vec::new();
+        for (_, eid, hourly) in targets {
+            if !*hourly && !seen.contains(eid) {
+                seen.push(eid.clone());
+            }
+        }
+        seen
+    };
+    if !energy_eids.is_empty() {
+        let q_day = serde_json::json!({
+            "id": 103,
+            "type": "recorder/statistics_during_period",
+            "start_time": start_33,
+            "end_time": end_t,
+            "statistic_ids": energy_eids,
+            "period": "day",
+            "types": ["change"]
+        });
+        match ws_query_value(&mut ws, 103, q_day) {
+            Ok(day_res) => {
+                for eid in &energy_eids {
+                    let mut by_day: HashMap<String, f64> = HashMap::new();
+                    if let Some(arr) = day_res.get(eid).and_then(Value::as_array) {
+                        for b in arr {
+                            if let Some(k) = stats_bucket_day_key(b) {
+                                let change = b
+                                    .get("change")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.0)
+                                    .max(0.0);
+                                by_day.insert(k, change);
+                            }
+                        }
+                    }
+                    results.insert(
+                        eid.clone(),
+                        aggregate_socket_days(&by_day, &today_dt, &today_key),
+                    );
+                }
+            }
+            Err(e) => {
+                for eid in &energy_eids {
+                    results.insert(eid.clone(), Err(e.clone()));
+                }
+            }
+        }
+    }
+
+    let _ = ws.close(None);
+    targets
+        .iter()
+        .map(|(tid, eid, _)| {
+            let r = results
+                .remove(eid)
+                .unwrap_or_else(|| Err("未返回统计结果".into()));
+            (tid.clone(), r)
+        })
+        .collect()
+}
+
+fn stats_bucket_day_key(b: &Value) -> Option<String> {
+    let start_ms = b
+        .get("start")
+        .and_then(Value::as_i64)
+        .or_else(|| b.get("start").and_then(Value::as_f64).map(|v| v as i64))?;
+    let dt = gtk::glib::DateTime::from_unix_local(start_ms / 1000).ok()?;
+    let k = dt.format("%Y-%m-%d").ok()?;
+    Some(k.to_string())
 }
 
 /// 调用 Home Assistant 服务（目前只用于加湿器开关/模式/目标湿度/自清洁）
@@ -2197,5 +2339,28 @@ mod tests {
         assert_eq!(got[0].entity_id, "sensor.temp");
         assert_eq!(got[0].state, "23.5");
         assert_eq!(got[0].unit, "°C");
+    }
+}
+
+#[cfg(test)]
+mod energy_batch_tests {
+    #[test]
+    fn aggregate_socket_days_computes_today_month_and_week() {
+        let now_secs = 1_767_000_000i64; // fixed epoch
+        let today = gtk::glib::DateTime::from_unix_local(now_secs).unwrap();
+        let today_key = today.format("%Y-%m-%d").unwrap().to_string();
+        let mut by_day = std::collections::HashMap::new();
+        by_day.insert(today_key.clone(), 1.25);
+        for i in 1..7 {
+            let d = today.add_days(-i).unwrap();
+            by_day.insert(d.format("%Y-%m-%d").unwrap().to_string(), i as f64);
+        }
+        let st = super::aggregate_socket_days(&by_day, &today, &today_key).unwrap();
+        assert!((st.today_kwh - 1.25).abs() < 1e-9);
+        // month = sum of all entries in by_day (1.25 + 1+..+6 = 22.25)
+        assert!((st.month_kwh - 22.25).abs() < 1e-9);
+        assert_eq!(st.week_kwh.len(), 7);
+        assert_eq!(st.week_labels.len(), 7);
+        assert!((st.week_kwh[6] - st.today_kwh).abs() < 1e-9);
     }
 }

@@ -11,8 +11,6 @@ const WHITE: (f64, f64, f64) = (1.0, 1.0, 1.0);
 pub(crate) const UI_FONT: &str = "Noto Sans CJK SC";
 /// 7 日天气卡片区高度（1% 内容宽为单位）；其余竖向空间留给小时折线与生肖
 const DAY7_H_U: f64 = 23.0;
-/// 小时折线与 7 日双折线统一线宽（u）：辉光 + 主笔迹
-const WAVE_LINE_GLOW_U: f64 = 0.70;
 const WAVE_LINE_W_U: f64 = 0.28;
 /// 三条折线（小时 / 7 日最高 / 7 日最低）的霓虹流动速度：
 /// 每单位 anim 固定推进的屏幕距离（u），不随折线宽度变化
@@ -59,7 +57,76 @@ pub(crate) fn glow_k(st: &State) -> f64 {
     st.glow.px() / 7.0
 }
 
-/// 圆角矩形外发光：多层扩散描边近似 box-shadow 光晕，spread 为外扩尺度
+/// 对 ARgb32（小端预乘 BGRA）做 3 次可分离前缀和盒式模糊，近似高斯柔光
+fn blur_argb_premul(surf: &mut cairo::ImageSurface, radius: usize) {
+    if radius == 0 {
+        return;
+    }
+    let (w, h, stride) = (
+        surf.width() as usize,
+        surf.height() as usize,
+        surf.stride() as usize,
+    );
+    let Ok(data) = surf.data() else {
+        return;
+    };
+    let mut src = data.to_vec();
+    drop(data);
+    let mut tmp = vec![0u8; src.len()];
+
+    for _ in 0..3 {
+        // 横向：src -> tmp（每行前缀和，区间外不留残值）
+        let mut prefix = Vec::with_capacity(w + 1);
+        for y in 0..h {
+            let row = y * stride;
+            prefix.clear();
+            prefix.push([0u32; 4]);
+            let mut acc = [0u32; 4];
+            for x in 0..w {
+                for c in 0..4 {
+                    acc[c] += src[row + x * 4 + c] as u32;
+                }
+                prefix.push(acc);
+            }
+            for x in 0..w {
+                let l = x.saturating_sub(radius);
+                let r_end = (x + radius + 1).min(w);
+                let cnt = (r_end - l) as u32;
+                for c in 0..4 {
+                    tmp[row + x * 4 + c] = ((prefix[r_end][c] - prefix[l][c]) / cnt) as u8;
+                }
+            }
+        }
+        // 纵向：tmp -> src（按列前缀和，不改动源数据）
+        let mut prefix = vec![[0u32; 4]; h + 1];
+        for x in 0..w {
+            let mut acc = [0u32; 4];
+            prefix[0] = [0u32; 4];
+            for y in 0..h {
+                let off = y * stride + x * 4;
+                for c in 0..4 {
+                    acc[c] += tmp[off + c] as u32;
+                }
+                prefix[y + 1] = acc;
+            }
+            for y in 0..h {
+                let top = y.saturating_sub(radius);
+                let bot = (y + radius + 1).min(h);
+                let cnt = (bot - top) as u32;
+                let off = y * stride + x * 4;
+                for c in 0..4 {
+                    src[off + c] = ((prefix[bot][c] - prefix[top][c]) / cnt) as u8;
+                }
+            }
+        }
+    }
+    if let Ok(mut d2) = surf.data() {
+        d2.copy_from_slice(&src);
+    }
+    surf.mark_dirty();
+}
+
+/// 柔光外发光：把圆角边框画进离屏小画布做模糊，呈现向外柔和扩散的光晕（非硬边加粗环）
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_rect_glow(
     cr: &cairo::Context,
@@ -74,14 +141,129 @@ pub(crate) fn draw_rect_glow(
     if spread <= 0.05 || c.a <= 0.0 {
         return;
     }
-    cr.save().ok();
-    cr.set_line_join(cairo::LineJoin::Round);
-    for (mult, alpha_scale) in [(2.2, 0.20), (1.5, 0.30), (0.9, 0.40)] {
-        round_rect(cr, x, y, w, h, r);
-        cr.set_line_width(spread * mult);
-        set_rgba(cr, c, alpha_scale);
-        cr.stroke().ok();
+    // 离屏缩小渲染半径做模糊再放大贴回，兼具柔和光斑与性能
+    let scale = 0.5_f64.min(220.0 / (w + spread * 4.0).max(1.0));
+    let pad = spread * 3.2;
+    let pw = ((w + 2.0 * pad) * scale).ceil().max(4.0) as i32;
+    let ph = ((h + 2.0 * pad) * scale).ceil().max(4.0) as i32;
+    let blur_r = ((spread * scale) / 1.7).round().max(1.0) as usize;
+
+    // 主层：紧凑明亮光晕；扩散层：偏移更大半径的柔和外溢（不规则外扩感）
+    for (off_dx, off_dy, extra_blur, a_scale, lw_k) in [
+        (0.0, 0.0, 0.0, 1.15, 0.55),
+        (spread * 0.35, -spread * 0.28, spread * 0.45, 0.65, 0.9),
+    ] {
+        let Ok(mut surf) = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph) else {
+            continue;
+        };
+        if let Ok(sc) = cairo::Context::new(&surf) {
+            sc.save().ok();
+            sc.scale(scale, scale);
+            sc.translate(pad, pad);
+            round_rect(&sc, 0.0, 0.0, w, h, r);
+            set_rgba(&sc, c, (c.a * a_scale).min(1.0));
+            sc.set_line_width((spread * lw_k).max(0.8));
+            sc.set_line_join(cairo::LineJoin::Round);
+            sc.stroke().ok();
+            sc.restore().ok();
+        }
+        let rr = if extra_blur > 0.0 {
+            blur_r + ((extra_blur * scale) / 1.7) as usize
+        } else {
+            blur_r
+        };
+        blur_argb_premul(&mut surf, rr);
+        cr.save().ok();
+        cr.translate(x - pad + off_dx * 0.5, y - pad + off_dy * 0.5);
+        cr.scale(1.0 / scale, 1.0 / scale);
+        cr.set_source_surface(&surf, 0.0, 0.0).ok();
+        cr.paint().ok();
+        cr.restore().ok();
     }
+}
+
+/// 折线光晕档位参数：(alpha, 底宽倍数, 模糊半径)，低档轻、中档淡、高档浓
+fn curve_glow_params(st: &State, u: f64) -> (f64, f64, f64) {
+    match st.glow {
+        crate::theme::GlowLevel::Soft => (0.22, 1.25, u * 0.40),
+        crate::theme::GlowLevel::Normal => (0.36, 1.40, u * 0.60),
+        crate::theme::GlowLevel::High => (0.85, 2.40, u * 14.0 * 0.085),
+    }
+}
+
+/// 折线绘制：柔光扩散底（离屏模糊缓存到静态场景）+ 清晰主线，不再是加宽硬阴影
+fn draw_curve_with_glow(
+    cr: &cairo::Context,
+    segments: &[Vec<(f64, f64)>],
+    col: (f64, f64, f64),
+    u: f64,
+    glow: (f64, f64, f64),
+) {
+    let (g_alpha, g_w, blur_px) = glow;
+    let mut runs: Vec<Vec<(f64, f64)>> =
+        segments.iter().filter(|s| s.len() >= 2).cloned().collect();
+    if runs.is_empty() {
+        return;
+    }
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for r in &runs {
+        for &(x, y) in r {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    let scale = 0.5;
+    let pad = blur_px * 3.2 + u;
+    let pw = ((max_x - min_x + 2.0 * pad) * scale).ceil().max(8.0) as i32;
+    let ph = ((max_y - min_y + 2.0 * pad) * scale).ceil().max(8.0) as i32;
+    if let Ok(mut surf) = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph) {
+        if let Ok(sc) = cairo::Context::new(&surf) {
+            sc.save().ok();
+            sc.scale(scale, scale);
+            sc.translate(pad - min_x, pad - min_y);
+            sc.set_line_cap(cairo::LineCap::Round);
+            sc.set_line_join(cairo::LineJoin::Round);
+            for seg in &runs {
+                sc.move_to(seg[0].0, seg[0].1);
+                for &(x, y) in &seg[1..] {
+                    sc.line_to(x, y);
+                }
+            }
+            sc.set_source_rgba(col.0, col.1, col.2, g_alpha);
+            sc.set_line_width(WAVE_LINE_W_U * u * g_w);
+            sc.stroke().ok();
+            sc.restore().ok();
+        }
+        let radius = ((blur_px * scale) / 1.7).round().max(1.0) as usize;
+        blur_argb_premul(&mut surf, radius);
+        cr.save().ok();
+        cr.translate(min_x - pad, min_y - pad);
+        cr.scale(1.0 / scale, 1.0 / scale);
+        cr.set_source_surface(&surf, 0.0, 0.0).ok();
+        cr.paint().ok();
+        cr.restore().ok();
+    }
+    // 清晰主折线
+    cr.save().ok();
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+    cr.new_path();
+    for seg in runs.drain(..) {
+        cr.move_to(seg[0].0, seg[0].1);
+        for &(x, y) in &seg[1..] {
+            cr.line_to(x, y);
+        }
+    }
+    set(cr, col, 1.0);
+    cr.set_line_width(WAVE_LINE_W_U * u);
+    cr.stroke().ok();
     cr.restore().ok();
 }
 
@@ -251,18 +433,14 @@ fn draw_big_temp_gradient(
         }
         if let Some(c) = slot.as_ref() {
             cr.save().ok();
-            if st.fx_on {
-                let grad = temp_wave_gradient(
-                    c.ink_top,
-                    c.ink_h,
-                    st.anim,
-                    pal.t.curve_high.rgb(),
-                    pal.t.curve_low.rgb(),
-                );
-                cr.set_source(&grad).ok();
-            } else {
-                set(cr, pal.t.primary.rgb(), 1.0);
-            }
+            let grad = temp_wave_gradient(
+                c.ink_top,
+                c.ink_h,
+                st.anim,
+                pal.t.curve_high.rgb(),
+                pal.t.curve_low.rgb(),
+            );
+            cr.set_source(&grad).ok();
             cr.mask_surface(&c.mask, c.place_x, c.place_y).ok();
             cr.restore().ok();
             return;
@@ -274,18 +452,11 @@ fn draw_big_temp_gradient(
     let grad = temp_wave_gradient(
         ink_top,
         h,
-        if st.fx_on { st.anim } else { 0.0 },
+        st.anim,
         pal.t.curve_high.rgb(),
         pal.t.curve_low.rgb(),
     );
     cr.save().ok();
-    if !st.fx_on {
-        set(cr, pal.t.primary.rgb(), 1.0);
-        cr.move_to(box_x - ix, ink_top - iy);
-        show_layout(cr, &l);
-        cr.restore().ok();
-        return;
-    }
     cr.move_to(box_x - ix, ink_top - iy);
     cr.set_source(&grad).ok();
     show_layout(cr, &l);
@@ -462,13 +633,20 @@ pub(crate) fn round_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r:
 
 /// 全窗口静态场景缓存：背景 + 左右栏所有不随时间变化的内容。
 /// 特效/跑马灯动画帧只贴这张图 + 画时钟/滚动文字/粒子，不再重复排版整页文字。
+struct ClockGlowCache {
+    key: String,
+    surf: cairo::ImageSurface,
+    ox: f64,
+    oy: f64,
+}
+
 pub struct Backdrop {
     cal: CalCache,
+    clock_glow: Option<ClockGlowCache>,
     indoor: Option<IndoorCache>,
     temp: Option<TempCache>,
     scene: Option<cairo::ImageSurface>,
     key: Option<u64>,
-    fx_aura: Option<(String, cairo::ImageSurface, cairo::ImageSurface)>,
 }
 
 /// 右上室内温湿度/时间块缓存：智能家居温湿度计变化时才重新排版
@@ -493,11 +671,11 @@ impl Backdrop {
     pub fn new() -> Self {
         Self {
             cal: CalCache::new(),
+            clock_glow: None,
             indoor: None,
             temp: None,
             scene: None,
             key: None,
-            fx_aura: None,
         }
     }
 }
@@ -657,71 +835,6 @@ fn paint_theme_backdrop(cr: &cairo::Context, w: i32, h: i32, st: &State) {
         cr.fill().ok();
         cr.restore().ok();
     }
-
-    // 主题专属背景特效（非流动部分，置于底层不压字）
-    if st.fx_on {
-        match st.theme.fx {
-            theme::FxKind::Scanlines => {
-                cr.save().ok();
-                cr.set_source_rgba(t.primary.r, t.primary.g, t.primary.b, 0.04);
-                let mut sy = 0.0;
-                while sy < hf {
-                    cr.rectangle(0.0, sy, wf, 1.0);
-                    sy += 4.0;
-                }
-                cr.fill().ok();
-                cr.restore().ok();
-            }
-            theme::FxKind::Crimson => {
-                let vg = cairo::RadialGradient::new(
-                    wf * 0.5,
-                    hf * 0.5,
-                    hf * 0.45,
-                    wf * 0.5,
-                    hf * 0.5,
-                    wf * 0.62,
-                );
-                vg.add_color_stop_rgba(0.0, t.primary.r, t.primary.g, t.primary.b, 0.0);
-                vg.add_color_stop_rgba(1.0, t.primary.r, t.primary.g, t.primary.b, 0.12);
-                cr.set_source(&vg).ok();
-                cr.paint().ok();
-            }
-            theme::FxKind::Guochao => {
-                for (px, py, pr, col) in [
-                    (
-                        0.22,
-                        0.76,
-                        0.42,
-                        Rgba {
-                            r: 1.0,
-                            g: 59.0 / 255.0,
-                            b: 48.0 / 255.0,
-                            a: 0.10,
-                        },
-                    ),
-                    (
-                        0.82,
-                        0.20,
-                        0.44,
-                        Rgba {
-                            r: 24.0 / 255.0,
-                            g: 224.0 / 255.0,
-                            b: 193.0 / 255.0,
-                            a: 0.11,
-                        },
-                    ),
-                ] {
-                    let (cx, cy) = (wf * px, hf * py);
-                    let rg = cairo::RadialGradient::new(cx, cy, 0.0, cx, cy, wf * pr);
-                    rg.add_color_stop_rgba(0.0, col.r, col.g, col.b, col.a);
-                    rg.add_color_stop_rgba(1.0, col.r, col.g, col.b, 0.0);
-                    cr.set_source(&rg).ok();
-                    cr.paint().ok();
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 /// 主题背景（由当前配色 token 决定）
@@ -773,12 +886,7 @@ fn scene_key(w: i32, h: i32, st: &State) -> u64 {
     hash_i32(&mut k, h);
     hash_bytes(
         &mut k,
-        &[
-            st.theme_dark as u8,
-            st.cyber as u8,
-            st.fx_on as u8,
-            st.grid_on as u8,
-        ],
+        &[st.theme_dark as u8, st.cyber as u8, st.grid_on as u8],
     );
     hash_str(&mut k, st.glow.as_str());
     hash_str(&mut k, st.theme.id);
@@ -1082,53 +1190,6 @@ pub fn draw(cr: &cairo::Context, w: i32, h: i32, st: &State, bd: &mut Backdrop) 
         draw_scene_content(cr, &g, st, &mut bd.cal);
     }
 
-    // 动态特效呼吸光晕：预烘焙成两张小贴图缓存，每帧只做带透明度贴图（避免逐帧径向渐变光栅化）
-    if st.fx_on {
-        let t = st.theme.tokens();
-        let u = g.u;
-        let build = |col: Rgba| -> Option<cairo::ImageSurface> {
-            let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 128, 128).ok()?;
-            let cc = cairo::Context::new(&surf).ok()?;
-            let rg = cairo::RadialGradient::new(64.0, 64.0, 0.0, 64.0, 64.0, 64.0);
-            rg.add_color_stop_rgba(0.0, col.r, col.g, col.b, 1.0);
-            rg.add_color_stop_rgba(1.0, col.r, col.g, col.b, 0.0);
-            cc.set_source(&rg).ok()?;
-            cc.paint().ok()?;
-            Some(surf)
-        };
-        let need_build = match &bd.fx_aura {
-            Some((tid, _, _)) => tid != st.theme.id,
-            None => true,
-        };
-        if need_build {
-            if let (Some(sa), Some(sb)) = (build(t.primary), build(t.secondary)) {
-                bd.fx_aura = Some((st.theme.id.to_string(), sa, sb));
-            }
-        }
-        if let Some((_, sa, sb)) = &bd.fx_aura {
-            let phase = st.anim * 1.1;
-            for (surf, cx, cy, rad, off) in [
-                (sa, g.rx + 19.95 * u, g.ry + 6.4 * u, 5.9 * u, 0.0),
-                (
-                    sb,
-                    g.rx + 50.0 * u,
-                    g.ry + 5.5 * u,
-                    4.9 * u,
-                    std::f64::consts::PI,
-                ),
-            ] {
-                let amp = (phase + off).sin() * 0.5 + 0.5;
-                let a = 0.03 + 0.09 * amp;
-                cr.save().ok();
-                cr.translate(cx - rad, cy - rad);
-                cr.scale(rad / 64.0, rad / 64.0);
-                cr.set_source_surface(surf, 0.0, 0.0).ok();
-                cr.paint_with_alpha(a).ok();
-                cr.restore().ok();
-            }
-        }
-    }
-
     let clip = cr.clip_extents().unwrap_or((0.0, 0.0, w as f64, h as f64));
     let split = g.rx + 40.0 * g.u;
     cr.save().ok();
@@ -1137,7 +1198,7 @@ pub fn draw(cr: &cairo::Context, w: i32, h: i32, st: &State, bd: &mut Backdrop) 
     if clip.2 > g.rx && clip.0 < split && clip.3 > g.ry && clip.1 < g.ry + g.rh {
         // 拖动翻月时，日历单独叠加在静态场景之上（静态场景未含日历）
         draw_drag_calendar(cr, &g, st, &mut bd.cal);
-        draw_left_dynamic(cr, &g, st, &bd.cal);
+        draw_left_dynamic(cr, &g, st, &bd.cal, &mut bd.clock_glow);
     }
     if clip.2 > split && clip.0 < g.rx + g.rw && clip.3 > g.ry && clip.1 < g.ry + g.rh {
         draw_indoor_block(cr, &g, st, &mut bd.indoor);
@@ -1152,33 +1213,6 @@ pub fn draw(cr: &cairo::Context, w: i32, h: i32, st: &State, bd: &mut Backdrop) 
     }
     cr.restore().ok();
 
-    // 全息幻彩流动光膜覆盖（仅 fx-holo 主题开启特效时）
-    if st.fx_on && st.theme.fx == theme::FxKind::Holo {
-        cr.save().ok();
-        round_rect(cr, g.rx, g.ry, g.rw, (h as f64 - g.ry).max(0.0), 1.2 * g.u);
-        cr.clip();
-        let period = g.rw * 1.6;
-        let shift = (st.anim * 12.0) % period;
-        let grad = cairo::LinearGradient::new(
-            g.rx - shift,
-            g.ry,
-            g.rx - shift + period,
-            g.ry + g.rh * 0.6,
-        );
-        let stops = [
-            (0.0, 0.133, 0.961, 0.898, 0.14),
-            (0.35, 0.753, 0.424, 1.0, 0.16),
-            (0.68, 1.0, 0.310, 0.847, 0.14),
-            (1.0, 0.133, 0.961, 0.898, 0.12),
-        ];
-        for (off, r, gg, b, a) in stops {
-            grad.add_color_stop_rgba(off, r, gg, b, a);
-        }
-        cr.set_source(&grad).ok();
-        cr.paint().ok();
-        cr.restore().ok();
-    }
-
     // 4:3 等屏幕底部剩余空间：智能家居设备布局区（16:9 自动隐藏）
     // 局部重绘时钟/主温度时不跑整片设备卡绘制
     if st.ha.detail_socket.is_some() || clip.3 > g.ry + g.rh {
@@ -1191,11 +1225,7 @@ pub fn draw(cr: &cairo::Context, w: i32, h: i32, st: &State, bd: &mut Backdrop) 
     if st.cyber {
         // 四角 HUD 括号：hud1/hud2 双色 + 发光强度外辉光 + 动态呼吸脉冲
         let t = st.theme.tokens();
-        let pulse = if st.fx_on {
-            0.35 + 0.65 * ((st.anim * 1.4).sin() * 0.5 + 0.5)
-        } else {
-            1.0
-        };
+        let pulse = 1.0;
         let len = 2.8 * g.u;
         let off = 1.1 * g.u;
         let (l, top, b) = (g.rx + off, g.ry + off, g.ry + g.rh - off);
@@ -1350,7 +1380,13 @@ fn draw_left_static(cr: &cairo::Context, g: &Geometry, st: &State, cache: &mut C
 }
 
 /// 左栏动态部分：每秒变化的时钟 + 超宽农历跑马灯
-fn draw_left_dynamic(cr: &cairo::Context, g: &Geometry, st: &State, cache: &CalCache) {
+fn draw_left_dynamic(
+    cr: &cairo::Context,
+    g: &Geometry,
+    st: &State,
+    cache: &CalCache,
+    glow_slot: &mut Option<ClockGlowCache>,
+) {
     let pal = palette(st);
     let u = g.u;
     let v = g.v;
@@ -1365,82 +1401,73 @@ fn draw_left_dynamic(cr: &cairo::Context, g: &Geometry, st: &State, cache: &CalC
     let clock_lift = 2.44 * v;
     let clock_x = x0 + width / 2.0;
     let clock_y = y0 + 0.5 * v + (time_h - 0.5 * v - clock_size * 1.2) / 2.0 - clock_lift;
-    // 主题时钟：clockText 主字 + clockGlow 外辉光（发光强度可调）；全息主题带流动渐变
+    // 主题时钟：clockText 主字 + clockGlow 外辉光（发光强度可调）
     let clock_weight = pango::Weight::Semibold;
     let l = layout(cr, &st.clock, clock_size, clock_weight, UI_FONT);
     let (cw, _) = l.pixel_size();
     let start_x = clock_x - cw as f64 / 2.0;
-    let breathe = if st.fx_on {
-        0.40 + 1.05 * ((st.anim * 1.3).sin() * 0.5 + 0.5)
-    } else {
-        1.0
-    };
-    let gk = glow_k(st) * breathe;
-    cr.save().ok();
-    cr.move_to(start_x, clock_y);
-    pangocairo::functions::layout_path(cr, &l);
-    cr.set_line_join(cairo::LineJoin::Round);
-    set_rgba(cr, pal.t.clock_glow, 0.55);
-    cr.set_line_width((clock_size * 0.12 * gk).max(1.0));
-    cr.stroke().ok();
-    set_rgba(
-        cr,
-        pal.t.clock_glow,
-        (0.55 + 0.45 * breathe.min(1.2)).min(1.0),
+    let gk = glow_k(st);
+    // 时钟柔光光晕：多层字描边后做高斯近似模糊并缓存，呈现柔和外溢而非硬描边圈
+    let ckey = format!(
+        "{}|{}|{}|{}|{}",
+        st.clock,
+        st.theme.id,
+        st.glow.as_str(),
+        clock_size.round() as i32,
+        cr.matrix().xx().round() as i32
     );
-    cr.set_line_width((clock_size * 0.06 * gk).max(1.0));
-    cr.stroke().ok();
-    cr.restore().ok();
-    if st.theme.fx == theme::FxKind::Holo && st.fx_on {
-        // 全息幻彩时钟：青 -> 紫 -> 粉 -> 青 缓慢流动渐变
-        let span = cw as f64 * 2.0;
-        let shift = (st.anim * 0.06) % (cw as f64);
-        let grad = cairo::LinearGradient::new(start_x - shift, 0.0, start_x - shift + span, 0.0);
-        let stops = [
-            (0.0, 0.549, 0.984, 0.898),
-            (0.18, 0.878, 0.710, 1.0),
-            (0.34, 1.0, 0.588, 0.910),
-            (0.50, 0.549, 0.984, 0.898),
-            (0.68, 0.878, 0.710, 1.0),
-            (0.84, 1.0, 0.588, 0.910),
-            (1.0, 0.549, 0.984, 0.898),
-        ];
-        for (off, r, g, b) in stops {
-            grad.add_color_stop_rgb(off, r, g, b);
+    let rebuild = glow_slot.as_ref().is_none_or(|c| c.key != ckey);
+    if rebuild {
+        let pad = clock_size * (0.18 + 0.42 * gk);
+        let sw = (cw as f64 + 2.0 * pad).ceil() as i32;
+        let sh = (clock_size * 1.6 + 2.0 * pad).ceil() as i32;
+        let ok_surf = cairo::ImageSurface::create(cairo::Format::ARgb32, sw.max(8), sh.max(8))
+            .ok()
+            .map(|mut surf| {
+                if let Ok(sc) = cairo::Context::new(&surf) {
+                    sc.save().ok();
+                    sc.translate(pad, pad + clock_size * 0.1);
+                    pangocairo::functions::layout_path(&sc, &l);
+                    sc.set_line_join(cairo::LineJoin::Round);
+                    set_rgba(&sc, pal.t.clock_glow, 0.55);
+                    sc.set_line_width(clock_size * 0.10);
+                    sc.stroke_preserve().ok();
+                    set_rgba(&sc, pal.t.clock_glow, 0.95);
+                    sc.set_line_width(clock_size * 0.04);
+                    sc.stroke().ok();
+                    sc.restore().ok();
+                }
+                let radius = ((clock_size * 0.075 * gk) / 1.7).max(1.0) as usize;
+                blur_argb_premul(&mut surf, radius);
+                surf
+            });
+        if let Some(surf) = ok_surf {
+            *glow_slot = Some(ClockGlowCache {
+                key: ckey.clone(),
+                surf,
+                ox: start_x - pad,
+                oy: clock_y - pad - clock_size * 0.1,
+            });
         }
-        cr.save().ok();
-        cr.move_to(start_x, clock_y);
-        cr.set_source(&grad).ok();
-        show_layout(cr, &l);
-        cr.restore().ok();
-    } else {
-        if st.theme.fx == theme::FxKind::Scanlines && st.fx_on {
-            // 夜之城色散描边
-            cr.save().ok();
-            cr.move_to(start_x + 0.2 * u, clock_y);
-            pangocairo::functions::layout_path(cr, &l);
-            set_rgba(cr, pal.t.secondary, 0.35);
-            cr.set_line_width((clock_size * 0.025).max(1.0));
-            cr.stroke().ok();
-            cr.move_to(start_x - 0.2 * u, clock_y);
-            pangocairo::functions::layout_path(cr, &l);
-            set_rgba(cr, pal.t.tertiary, 0.35);
-            cr.stroke().ok();
-            cr.restore().ok();
-        }
-        draw_text_keep_color(
-            cr,
-            &st.clock,
-            clock_x,
-            clock_y,
-            clock_size,
-            pal.t.clock_text.rgb(),
-            1.0,
-            clock_weight,
-            UI_FONT,
-            0.5,
-        );
     }
+    if let Some(c) = glow_slot.as_ref() {
+        cr.save().ok();
+        cr.set_source_surface(&c.surf, c.ox, c.oy).ok();
+        cr.paint().ok();
+        cr.restore().ok();
+    }
+    draw_text_keep_color(
+        cr,
+        &st.clock,
+        clock_x,
+        clock_y,
+        clock_size,
+        pal.t.clock_text.rgb(),
+        1.0,
+        clock_weight,
+        UI_FONT,
+        0.5,
+    );
 
     // 拖动时跑马灯由 draw_drag_calendar 按拖动偏移重画，这里不重复画在原点
     let dragging = st.cal_drag.as_ref().is_some_and(|d| d.active);
@@ -3002,16 +3029,15 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
     if let Some(hg7) = day7_geom(g, st) {
         let low_label_color = pal.t.curve_low.rgb();
         let high_label_color = pal.t.curve_high.rgb();
-        // 静态主题高低温双折线（分别映射到各自温区）+ 节点天气图标
-        cr.save().ok();
-        cr.set_line_cap(cairo::LineCap::Round);
-        cr.set_line_join(cairo::LineJoin::Round);
+        // 静态主题高低温双折线（各自温区映射 + 模糊柔光，随静态场景缓存）
+        // 中低档位弱化折线光晕，仅高档呈现明显扩散柔光
+        let glow_p = curve_glow_params(st, u);
         for (vals, high, col) in [
             (&hg7.lows, false, pal.t.curve_low.rgb()),
             (&hg7.highs, true, pal.t.curve_high.rgb()),
         ] {
-            let mut prev = false;
-            cr.new_path();
+            let mut segs: Vec<Vec<(f64, f64)>> = Vec::new();
+            let mut cur: Vec<(f64, f64)> = Vec::new();
             for (i, v) in vals.iter().enumerate() {
                 if i >= hg7.centers.len() {
                     break;
@@ -3023,24 +3049,16 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
                     } else {
                         hg7.map_y_low(*t)
                     };
-                    if prev {
-                        cr.line_to(x, y);
-                    } else {
-                        cr.move_to(x, y);
-                        prev = true;
-                    }
-                } else {
-                    prev = false;
+                    cur.push((x, y));
+                } else if !cur.is_empty() {
+                    segs.push(std::mem::take(&mut cur));
                 }
             }
-            cr.set_line_width(WAVE_LINE_GLOW_U * u * glow_k(st));
-            set(cr, col, 0.18);
-            cr.stroke_preserve().ok();
-            cr.set_line_width(WAVE_LINE_W_U * u);
-            set(cr, col, 1.0);
-            cr.stroke().ok();
+            if !cur.is_empty() {
+                segs.push(cur);
+            }
+            draw_curve_with_glow(cr, &segs, col, u, glow_p);
         }
-        cr.restore().ok();
         draw_day7_point_icons(cr, &hg7, &pal, st);
         // 上折线（最高温）上方显示温度，下折线（最低温）下方显示温度
         for (i, d) in w.daily.iter().take(7).enumerate() {
@@ -3173,24 +3191,14 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
                 0.5,
             );
         }
-        // 静态主题折线 + 节点天气图标（随静态场景缓存一次绘制）
-        if pts.len() > 1 {
-            cr.save().ok();
-            cr.new_path();
-            cr.move_to(pts[0].0, pts[0].1);
-            for p in &pts[1..] {
-                cr.line_to(p.0, p.1);
-            }
-            cr.set_line_cap(cairo::LineCap::Round);
-            cr.set_line_join(cairo::LineJoin::Round);
-            cr.set_line_width(WAVE_LINE_GLOW_U * u * glow_k(st));
-            set(cr, pal.t.curve_high.rgb(), 0.18);
-            cr.stroke_preserve().ok();
-            cr.set_line_width(WAVE_LINE_W_U * u);
-            set(cr, pal.t.curve_high.rgb(), 1.0);
-            cr.stroke().ok();
-            cr.restore().ok();
-        }
+        // 静态主题折线（模糊柔光）+ 节点天气图标（随静态场景缓存一次绘制）
+        draw_curve_with_glow(
+            cr,
+            std::slice::from_ref(&pts),
+            pal.t.curve_high.rgb(),
+            u,
+            curve_glow_params(st, u),
+        );
         draw_hourly_point_icons(cr, &hg, &pts, w, &pal, st);
         // 底部：小时 + 天气文字（图标已上移到折线节点），贴底留边距。
         // 连续相同的天气只显示第一列（阴、阴、阴 → 阴、空、空），切换时才显示下一段。
@@ -3258,4 +3266,50 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
         }
     }
     cr.restore().ok();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn blur_argb_is_symmetric_and_preserves_energy_away_from_edges() {
+        let mut s = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 64, 64).unwrap();
+        let stride = s.stride() as usize;
+        {
+            let mut d = s.data().unwrap();
+            for y in 29..36 {
+                for x in 29..36 {
+                    let off = y * stride + x * 4;
+                    d[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        s.mark_dirty();
+        super::blur_argb_premul(&mut s, 3);
+        let (p_c, p_1, p_2, l34, l30, l32x34, l32x30, sum) = {
+            let d = s.data().unwrap();
+            let px = |x: usize, y: usize| d[y * stride + x * 4 + 3];
+            let sum: u32 = (0..64)
+                .flat_map(|y| (0..64).map(move |x| (x, y)))
+                .map(|(x, y)| px(x, y) as u32)
+                .sum();
+            (
+                px(32, 32),
+                px(33, 32),
+                px(41, 32),
+                px(34, 32),
+                px(30, 32),
+                px(32, 34),
+                px(32, 30),
+                sum,
+            )
+        };
+        assert!(p_c > p_2 && p_1 > p_2, "{p_c} {p_1} {p_2}");
+        assert_eq!(l34, l30);
+        assert_eq!(l32x34, l32x30);
+        let expect = 255.0 * 49.0;
+        assert!(
+            (sum as f64 - expect).abs() / expect < 0.1,
+            "unexpected energy: {sum}"
+        );
+    }
 }
