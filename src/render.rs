@@ -1,16 +1,12 @@
 //! Cairo 绘制：按「1% 内容宽 / 1% 内容高」的比例坐标换算
 use crate::calendar;
+use crate::theme::{self, Rgba};
 use crate::State;
 use gtk::cairo;
-use gtk::gdk::prelude::GdkContextExt;
 use gtk::pango;
 use std::collections::HashMap;
 
-const ACCENT: (f64, f64, f64) = (0.3098, 0.7647, 0.9686); // #4fc3f7
 const WHITE: (f64, f64, f64) = (1.0, 1.0, 1.0);
-const RED: (f64, f64, f64) = (1.0, 0.0, 0.0);
-const AMBER: (f64, f64, f64) = (1.0, 0.702, 0.0); // #ffb300
-const MONTH_BG: (f64, f64, f64) = (150.0 / 255.0, 150.0 / 255.0, 150.0 / 255.0);
 
 pub(crate) const UI_FONT: &str = "Noto Sans CJK SC";
 /// 7 日天气卡片区高度（1% 内容宽为单位）；其余竖向空间留给小时折线与生肖
@@ -20,46 +16,33 @@ const WAVE_LINE_GLOW_U: f64 = 0.70;
 const WAVE_LINE_W_U: f64 = 0.28;
 /// 三条折线（小时 / 7 日最高 / 7 日最低）的霓虹流动速度：
 /// 每单位 anim 固定推进的屏幕距离（u），不随折线宽度变化
-const WAVE_LINE_TRAVEL_U: f64 = 4.3;
 pub(crate) const MONO_FONT: &str = "Noto Sans Mono CJK SC";
 const ICON_FONT: &str = "qweather-icons";
 
 // 赛博朋克调色板
-const CYAN: (f64, f64, f64) = (0.0, 0.93, 1.0);
-const MAGENTA: (f64, f64, f64) = (1.0, 0.17, 0.80);
-const NEON_VIOLET: (f64, f64, f64) = (0.72, 0.48, 1.0);
-const NEON_INK: (f64, f64, f64) = (0.88, 0.96, 1.0);
-const NEON_MONTH: (f64, f64, f64) = (0.42, 0.24, 0.78);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
+    /// 兼容旧绘制分支的语义色（均取自当前主题 token）
     pub(crate) accent: (f64, f64, f64),
     pub(crate) text: (f64, f64, f64),
     pub(crate) today: (f64, f64, f64),
     pub(crate) select: (f64, f64, f64),
-    pub(crate) month_bg: (f64, f64, f64),
     pub(crate) cyber: bool,
+    pub(crate) glow_k: f64,
+    pub(crate) t: &'static theme::ThemeTokens,
 }
 
 pub(crate) fn palette(st: &State) -> Palette {
-    if st.cyber {
-        Palette {
-            accent: CYAN,
-            text: NEON_INK,
-            today: MAGENTA,
-            select: NEON_VIOLET,
-            month_bg: NEON_MONTH,
-            cyber: true,
-        }
-    } else {
-        Palette {
-            accent: ACCENT,
-            text: WHITE,
-            today: RED,
-            select: AMBER,
-            month_bg: MONTH_BG,
-            cyber: false,
-        }
+    let t = st.theme.tokens();
+    Palette {
+        accent: t.secondary.rgb(),
+        text: t.text_primary.rgb(),
+        today: t.primary.rgb(),
+        select: t.primary.rgb(),
+        cyber: true,
+        glow_k: st.glow.px() / 7.0,
+        t,
     }
 }
 
@@ -67,39 +50,47 @@ pub(crate) fn set(cr: &cairo::Context, c: (f64, f64, f64), a: f64) {
     cr.set_source_rgba(c.0, c.1, c.2, a);
 }
 
-// 白字配色（默认启用，--color-text 可恢复彩色文字）：仅改文字，背景与图形配色保持不变
-std::thread_local! {
-    static WHITE_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+pub(crate) fn set_rgba(cr: &cairo::Context, c: Rgba, scale: f64) {
+    cr.set_source_rgba(c.r, c.g, c.b, c.a * scale);
 }
-pub(crate) fn set_white_text(on: bool) {
-    WHITE_TEXT.with(|v| v.set(on));
+
+/// 发光强度对应的半径缩放（标准炫酷=1.0，护眼微光≈0.29，高能赛博=2.0）
+pub(crate) fn glow_k(st: &State) -> f64 {
+    st.glow.px() / 7.0
 }
-pub(crate) fn white_text() -> bool {
-    WHITE_TEXT.with(|v| v.get())
+
+/// 圆角矩形外发光：多层扩散描边近似 box-shadow 光晕，spread 为外扩尺度
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_rect_glow(
+    cr: &cairo::Context,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    r: f64,
+    c: Rgba,
+    spread: f64,
+) {
+    if spread <= 0.05 || c.a <= 0.0 {
+        return;
+    }
+    cr.save().ok();
+    cr.set_line_join(cairo::LineJoin::Round);
+    for (mult, alpha_scale) in [(2.2, 0.20), (1.5, 0.30), (0.9, 0.40)] {
+        round_rect(cr, x, y, w, h, r);
+        cr.set_line_width(spread * mult);
+        set_rgba(cr, c, alpha_scale);
+        cr.stroke().ok();
+    }
+    cr.restore().ok();
 }
+
+/// 兼容旧调用点的恒等色变换（主题色由 token 直接提供，不再覆写为纯白）
 pub(crate) fn ink(c: (f64, f64, f64)) -> (f64, f64, f64) {
-    if white_text() {
-        WHITE
-    } else {
-        c
-    }
+    c
 }
 
-/// 读取当前 solid 笔刷的透明度，白字模式保留原有透明度（避免底层水印变实白）
-fn current_alpha(cr: &cairo::Context) -> f64 {
-    cairo::SolidPattern::try_from(cr.source())
-        .ok()
-        .and_then(|p| p.rgba().ok())
-        .map(|(_, _, _, a)| a)
-        .unwrap_or(1.0)
-}
-
-/// 文字绘制入口：白字模式下强制白色填充（保留原透明度，不改背景与图形）
 fn show_layout(cr: &cairo::Context, l: &pango::Layout) {
-    if white_text() {
-        let a = current_alpha(cr);
-        cr.set_source_rgba(WHITE.0, WHITE.1, WHITE.2, a);
-    }
     pangocairo::functions::show_layout(cr, l);
 }
 
@@ -259,10 +250,19 @@ fn draw_big_temp_gradient(
             }
         }
         if let Some(c) = slot.as_ref() {
-            let grad =
-                temp_wave_gradient(c.ink_top, c.ink_h, st.anim, ink(pal.accent), ink(pal.today));
             cr.save().ok();
-            cr.set_source(&grad).ok();
+            if st.fx_on {
+                let grad = temp_wave_gradient(
+                    c.ink_top,
+                    c.ink_h,
+                    st.anim,
+                    pal.t.curve_high.rgb(),
+                    pal.t.curve_low.rgb(),
+                );
+                cr.set_source(&grad).ok();
+            } else {
+                set(cr, pal.t.primary.rgb(), 1.0);
+            }
             cr.mask_surface(&c.mask, c.place_x, c.place_y).ok();
             cr.restore().ok();
             return;
@@ -271,8 +271,21 @@ fn draw_big_temp_gradient(
     // HiDPI 或遮罩创建失败时直接实时绘制渐变文字
     let (l, _w, h, iy, ix) = ink_run(cr, &text, size, pango::Weight::Semibold, MONO_FONT);
     let ink_top = box_y + (box_h - h) / 2.0;
-    let grad = temp_wave_gradient(ink_top, h, st.anim, ink(pal.accent), ink(pal.today));
+    let grad = temp_wave_gradient(
+        ink_top,
+        h,
+        if st.fx_on { st.anim } else { 0.0 },
+        pal.t.curve_high.rgb(),
+        pal.t.curve_low.rgb(),
+    );
     cr.save().ok();
+    if !st.fx_on {
+        set(cr, pal.t.primary.rgb(), 1.0);
+        cr.move_to(box_x - ix, ink_top - iy);
+        show_layout(cr, &l);
+        cr.restore().ok();
+        return;
+    }
     cr.move_to(box_x - ix, ink_top - iy);
     cr.set_source(&grad).ok();
     show_layout(cr, &l);
@@ -360,6 +373,29 @@ pub(crate) fn draw_text(
     (w as f64, h as f64)
 }
 
+/// 保留原色的文字绘制（用于日历节假日/周末/今日的颜色区分，不套白字覆盖）
+#[allow(clippy::too_many_arguments)]
+fn draw_text_keep_color(
+    cr: &cairo::Context,
+    text: &str,
+    x: f64,
+    y_top: f64,
+    size: f64,
+    c: (f64, f64, f64),
+    a: f64,
+    weight: pango::Weight,
+    family: &str,
+    anchor: f64,
+) -> (f64, f64) {
+    let l = layout(cr, text, size, weight, family);
+    let (w, h) = l.pixel_size();
+    let x0 = x - w as f64 * anchor;
+    cr.move_to(x0, y_top);
+    set(cr, c, a);
+    pangocairo::functions::show_layout(cr, &l);
+    (w as f64, h as f64)
+}
+
 /// 文字墨迹盒（宽, 高, 墨迹相对 layout 顶部的 y 偏移, layout）
 fn ink_run(
     cr: &cairo::Context,
@@ -428,23 +464,11 @@ pub(crate) fn round_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r:
 /// 特效/跑马灯动画帧只贴这张图 + 画时钟/滚动文字/粒子，不再重复排版整页文字。
 pub struct Backdrop {
     cal: CalCache,
-    clock: Option<ClockCache>,
     indoor: Option<IndoorCache>,
     temp: Option<TempCache>,
-    bg: Option<gtk::gdk_pixbuf::Pixbuf>,
     scene: Option<cairo::ImageSurface>,
     key: Option<u64>,
-}
-
-/// 赛博 3D 时钟缓存：每秒只重绘一张小图，动画帧只贴图
-/// 赛博 3D 时钟缓存：背面立体层/辉光 + 正面字形 alpha 遮罩，按秒重建；
-/// 正面流动渐变每帧只换渐变并贴遮罩
-struct ClockCache {
-    key: String,
-    back: cairo::ImageSurface,
-    mask: cairo::ImageSurface,
-    face_w: f64,
-    pad: f64,
+    fx_aura: Option<(String, cairo::ImageSurface, cairo::ImageSurface)>,
 }
 
 /// 右上室内温湿度/时间块缓存：智能家居温湿度计变化时才重新排版
@@ -469,19 +493,12 @@ impl Backdrop {
     pub fn new() -> Self {
         Self {
             cal: CalCache::new(),
-            clock: None,
             indoor: None,
             temp: None,
-            bg: None,
             scene: None,
             key: None,
+            fx_aura: None,
         }
-    }
-
-    pub fn set_source(&mut self, bg: Option<gtk::gdk_pixbuf::Pixbuf>) {
-        self.bg = bg;
-        self.scene = None;
-        self.key = None;
     }
 }
 
@@ -577,112 +594,139 @@ pub fn cell_at(g: &Geometry, x: f64, y: f64, st: &State) -> Option<String> {
     st.month.cells.get(r * 7 + c).map(|c| c.key.clone())
 }
 
-fn paint_cyber_backdrop(cr: &cairo::Context, w: i32, h: i32) {
+fn paint_theme_backdrop(cr: &cairo::Context, w: i32, h: i32, st: &State) {
+    let t = st.theme.tokens();
     let (wf, hf) = (w as f64, h as f64);
-    // 深空紫蓝渐变底
-    let bg = cairo::LinearGradient::new(0.0, 0.0, wf * 0.25, hf);
-    bg.add_color_stop_rgb(0.0, 0.015, 0.012, 0.06);
-    bg.add_color_stop_rgb(0.45, 0.045, 0.025, 0.13);
-    bg.add_color_stop_rgb(0.78, 0.13, 0.05, 0.22);
-    bg.add_color_stop_rgb(1.0, 0.02, 0.015, 0.07);
+    // 对角线性渐变底（bgStart -> bgMid -> bgEnd）
+    let bg = cairo::LinearGradient::new(0.0, 0.0, wf * 0.85, hf);
+    bg.add_color_stop_rgba(0.0, t.bg_start.r, t.bg_start.g, t.bg_start.b, 1.0);
+    bg.add_color_stop_rgba(0.52, t.bg_mid.r, t.bg_mid.g, t.bg_mid.b, 1.0);
+    bg.add_color_stop_rgba(1.0, t.bg_end.r, t.bg_end.g, t.bg_end.b, 1.0);
     cr.set_source(&bg).ok();
     cr.paint().ok();
 
-    // 左上青色、右下洋红霓虹雾光
-    let g1 = cairo::RadialGradient::new(wf * 0.18, hf * 0.18, 0.0, wf * 0.18, hf * 0.18, wf * 0.46);
-    g1.add_color_stop_rgba(0.0, 0.0, 0.85, 1.0, 0.20);
-    g1.add_color_stop_rgba(1.0, 0.0, 0.85, 1.0, 0.0);
-    cr.set_source(&g1).ok();
-    cr.paint().ok();
-    let g2 = cairo::RadialGradient::new(wf * 0.84, hf * 0.78, 0.0, wf * 0.84, hf * 0.78, wf * 0.48);
-    g2.add_color_stop_rgba(0.0, 1.0, 0.12, 0.78, 0.17);
-    g2.add_color_stop_rgba(1.0, 1.0, 0.12, 0.78, 0.0);
-    cr.set_source(&g2).ok();
-    cr.paint().ok();
-
-    // 透视霓虹网格
-    let horizon = hf * 0.60;
-    let cx = wf * 0.5;
-    cr.save().ok();
-    cr.set_line_width(1.0);
-    cr.set_source_rgba(0.0, 0.90, 1.0, 0.10);
-    for i in -14..=14 {
-        let bx = cx + i as f64 * wf * 0.09;
-        let tx = cx + (bx - cx) * 0.10;
-        cr.move_to(tx, horizon);
-        cr.line_to(bx, hf);
+    // 三处环境光晕（ambient1/2/3）
+    for (ax, ay, rad, c) in [
+        (0.14, 0.18, 0.46, t.ambient1),
+        (0.86, 0.24, 0.50, t.ambient2),
+        (0.50, 0.96, 0.55, t.ambient3),
+    ] {
+        if c.a <= 0.0 {
+            continue;
+        }
+        let (px, py) = (wf * ax, hf * ay);
+        let g = cairo::RadialGradient::new(px, py, 0.0, px, py, wf * rad);
+        g.add_color_stop_rgba(0.0, c.r, c.g, c.b, c.a);
+        g.add_color_stop_rgba(1.0, c.r, c.g, c.b, 0.0);
+        cr.set_source(&g).ok();
+        cr.paint().ok();
     }
-    cr.stroke().ok();
-    let mut y = horizon + 7.0;
-    let mut step = 6.0;
-    while y < hf {
-        cr.move_to(0.0, y);
-        cr.line_to(wf, y);
-        y += step;
-        step *= 1.32;
-    }
-    cr.stroke().ok();
 
-    // 地平线霓虹光带
-    let hg = cairo::LinearGradient::new(0.0, 0.0, wf, 0.0);
-    hg.add_color_stop_rgba(0.0, 0.0, 0.93, 1.0, 0.0);
-    hg.add_color_stop_rgba(0.35, 0.0, 0.93, 1.0, 0.55);
-    hg.add_color_stop_rgba(0.65, 1.0, 0.17, 0.80, 0.45);
-    hg.add_color_stop_rgba(1.0, 1.0, 0.17, 0.80, 0.0);
-    cr.set_source(&hg).ok();
-    cr.rectangle(0.0, horizon - 0.8, wf, 1.8);
-    cr.fill().ok();
+    // 透视霓虹网格（可开关）
+    if st.grid_on {
+        let horizon = hf * 0.60;
+        let cx = wf * 0.5;
+        cr.save().ok();
+        cr.set_line_width(1.0);
+        set_rgba(cr, t.grid, 0.55);
+        for i in -14..=14 {
+            let bx = cx + i as f64 * wf * 0.09;
+            let tx = cx + (bx - cx) * 0.10;
+            cr.move_to(tx, horizon);
+            cr.line_to(bx, hf);
+        }
+        cr.stroke().ok();
+        let mut y = horizon + 7.0;
+        let mut step = 6.0;
+        while y < hf {
+            cr.move_to(0.0, y);
+            cr.line_to(wf, y);
+            y += step;
+            step *= 1.32;
+        }
+        cr.stroke().ok();
 
-    // 扫描线
-    cr.set_source_rgba(0.0, 0.0, 0.0, 0.10);
-    let mut sy = 0.0;
-    while sy < hf {
-        cr.rectangle(0.0, sy, wf, 1.0);
-        sy += 4.0;
+        // 地平线霓虹光带
+        let hg = cairo::LinearGradient::new(0.0, 0.0, wf, 0.0);
+        hg.add_color_stop_rgba(0.0, t.hud2.r, t.hud2.g, t.hud2.b, 0.0);
+        hg.add_color_stop_rgba(0.35, t.hud2.r, t.hud2.g, t.hud2.b, 0.40);
+        hg.add_color_stop_rgba(0.65, t.hud1.r, t.hud1.g, t.hud1.b, 0.35);
+        hg.add_color_stop_rgba(1.0, t.hud1.r, t.hud1.g, t.hud1.b, 0.0);
+        cr.set_source(&hg).ok();
+        cr.rectangle(0.0, horizon - 0.8, wf, 1.8);
+        cr.fill().ok();
+        cr.restore().ok();
     }
-    cr.fill().ok();
-    cr.restore().ok();
+
+    // 主题专属背景特效（非流动部分，置于底层不压字）
+    if st.fx_on {
+        match st.theme.fx {
+            theme::FxKind::Scanlines => {
+                cr.save().ok();
+                cr.set_source_rgba(t.primary.r, t.primary.g, t.primary.b, 0.04);
+                let mut sy = 0.0;
+                while sy < hf {
+                    cr.rectangle(0.0, sy, wf, 1.0);
+                    sy += 4.0;
+                }
+                cr.fill().ok();
+                cr.restore().ok();
+            }
+            theme::FxKind::Crimson => {
+                let vg = cairo::RadialGradient::new(
+                    wf * 0.5,
+                    hf * 0.5,
+                    hf * 0.45,
+                    wf * 0.5,
+                    hf * 0.5,
+                    wf * 0.62,
+                );
+                vg.add_color_stop_rgba(0.0, t.primary.r, t.primary.g, t.primary.b, 0.0);
+                vg.add_color_stop_rgba(1.0, t.primary.r, t.primary.g, t.primary.b, 0.12);
+                cr.set_source(&vg).ok();
+                cr.paint().ok();
+            }
+            theme::FxKind::Guochao => {
+                for (px, py, pr, col) in [
+                    (
+                        0.22,
+                        0.76,
+                        0.42,
+                        Rgba {
+                            r: 1.0,
+                            g: 59.0 / 255.0,
+                            b: 48.0 / 255.0,
+                            a: 0.10,
+                        },
+                    ),
+                    (
+                        0.82,
+                        0.20,
+                        0.44,
+                        Rgba {
+                            r: 24.0 / 255.0,
+                            g: 224.0 / 255.0,
+                            b: 193.0 / 255.0,
+                            a: 0.11,
+                        },
+                    ),
+                ] {
+                    let (cx, cy) = (wf * px, hf * py);
+                    let rg = cairo::RadialGradient::new(cx, cy, 0.0, cx, cy, wf * pr);
+                    rg.add_color_stop_rgba(0.0, col.r, col.g, col.b, col.a);
+                    rg.add_color_stop_rgba(1.0, col.r, col.g, col.b, 0.0);
+                    cr.set_source(&rg).ok();
+                    cr.paint().ok();
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
-fn paint_backdrop(
-    cr: &cairo::Context,
-    w: i32,
-    h: i32,
-    dark: bool,
-    bg: Option<&gtk::gdk_pixbuf::Pixbuf>,
-    cyber: bool,
-) {
-    if cyber {
-        paint_cyber_backdrop(cr, w, h);
-        return;
-    }
-    if dark {
-        cr.set_source_rgb(
-            0x12 as f64 / 255.0,
-            0x12 as f64 / 255.0,
-            0x12 as f64 / 255.0,
-        );
-        cr.paint().ok();
-    } else {
-        if let Some(pb) = bg {
-            let (pw, ph) = (pb.width() as f64, pb.height() as f64);
-            let s = (w as f64 / pw).max(h as f64 / ph);
-            let dw = pw * s;
-            let dh = ph * s;
-            cr.save().ok();
-            cr.translate((w as f64 - dw) / 2.0, (h as f64 - dh) / 2.0);
-            cr.scale(dw / pw, dh / ph);
-            cr.set_source_pixbuf(pb, 0.0, 0.0);
-            cr.paint().ok();
-            cr.restore().ok();
-        } else {
-            cr.set_source_rgb(0.06, 0.07, 0.09);
-            cr.paint().ok();
-        }
-        // 主题底色：rgba(0,0,0,0.5)
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.5);
-        cr.paint().ok();
-    }
+/// 主题背景（由当前配色 token 决定）
+fn paint_backdrop(cr: &cairo::Context, w: i32, h: i32, st: &State) {
+    paint_theme_backdrop(cr, w, h, st);
 }
 
 fn hash_bytes(k: &mut u64, bytes: &[u8]) {
@@ -727,7 +771,17 @@ fn scene_key(w: i32, h: i32, st: &State) -> u64 {
     let mut k = 0xcbf29ce484222325u64;
     hash_i32(&mut k, w);
     hash_i32(&mut k, h);
-    hash_bytes(&mut k, &[st.theme_dark as u8, st.cyber as u8]);
+    hash_bytes(
+        &mut k,
+        &[
+            st.theme_dark as u8,
+            st.cyber as u8,
+            st.fx_on as u8,
+            st.grid_on as u8,
+        ],
+    );
+    hash_str(&mut k, st.glow.as_str());
+    hash_str(&mut k, st.theme.id);
     hash_i32(&mut k, st.date.0);
     hash_i32(&mut k, st.date.1);
     hash_i32(&mut k, st.date.2);
@@ -791,8 +845,9 @@ fn draw_scene_content(cr: &cairo::Context, g: &Geometry, st: &State, cache: &mut
     cr.clip();
 
     if st.cyber {
-        // 面板叠一层轻薄暗色，压低背景网格亮度保证文字可读
-        cr.set_source_rgba(0.015, 0.008, 0.055, 0.28);
+        // 叠一层主题底色，压低背景网格亮度保证文字可读
+        let bgm = st.theme.tokens().bg_mid;
+        cr.set_source_rgba(bgm.r, bgm.g, bgm.b, 0.22);
         cr.paint().ok();
     }
 
@@ -802,19 +857,206 @@ fn draw_scene_content(cr: &cairo::Context, g: &Geometry, st: &State, cache: &mut
     cr.restore().ok();
 }
 
-fn build_scene(
-    w: i32,
-    h: i32,
-    st: &State,
-    cache: &mut CalCache,
-    bg: Option<&gtk::gdk_pixbuf::Pixbuf>,
-) -> Option<cairo::ImageSurface> {
+fn build_scene(w: i32, h: i32, st: &State, cache: &mut CalCache) -> Option<cairo::ImageSurface> {
     let surf = cairo::ImageSurface::create(cairo::Format::Rgb24, w.max(1), h.max(1)).ok()?;
     let cr = cairo::Context::new(&surf).ok()?;
-    paint_backdrop(&cr, w, h, st.theme_dark, bg, st.cyber);
+    paint_backdrop(&cr, w, h, st);
     let g = geometry(w, h);
     draw_scene_content(&cr, &g, st, cache);
     Some(surf)
+}
+
+/// 悬浮「主题配色」按钮与下拉框几何（按钮贴上边框、居中于时钟中点/分钟数字上方）
+pub struct ThemeMenuGeom {
+    pub bx: f64,
+    pub by: f64,
+    pub bw: f64,
+    pub bh: f64,
+    pub mx: f64,
+    pub my: f64,
+    pub mw: f64,
+    pub mh: f64,
+    pub row_h: f64,
+    pub pad: f64,
+}
+
+pub fn theme_menu_geom(g: &Geometry) -> ThemeMenuGeom {
+    let u = g.u;
+    let bw = 13.5 * u;
+    let bh = 2.35 * u;
+    let bx = g.rx + 39.9 * u / 2.0 - bw / 2.0;
+    let by = g.ry;
+    let mw = 22.0 * u;
+    let row_h = 3.0 * u;
+    let pad = 0.35 * u;
+    let mh = crate::theme::THEMES.len() as f64 * row_h + 2.0 * pad;
+    let mx = (bx + bw / 2.0 - mw / 2.0).max(g.rx + 0.5 * u);
+    let my = by + bh + 0.35 * u;
+    ThemeMenuGeom {
+        bx,
+        by,
+        bw,
+        bh,
+        mx,
+        my,
+        mw,
+        mh,
+        row_h,
+        pad,
+    }
+}
+
+pub fn theme_menu_hit_button(g: &Geometry, x: f64, y: f64) -> bool {
+    let m = theme_menu_geom(g);
+    x >= m.bx && x <= m.bx + m.bw && y >= m.by - 0.2 * g.u && y <= m.by + m.bh
+}
+
+/// 悬浮唤醒热区：略宽于按钮但仍位于时钟字形上方，方便鼠标移入唤起
+pub fn theme_menu_hit_btn_zone(g: &Geometry, x: f64, y: f64) -> bool {
+    let m = theme_menu_geom(g);
+    x >= m.bx - 0.8 * g.u
+        && x <= m.bx + m.bw + 0.8 * g.u
+        && y >= m.by
+        && y <= m.by + m.bh + 0.25 * g.u
+}
+
+pub fn theme_menu_hit_item(g: &Geometry, x: f64, y: f64) -> Option<usize> {
+    let m = theme_menu_geom(g);
+    if x < m.mx || x > m.mx + m.mw || y < m.my + m.pad || y > m.my + m.mh - m.pad {
+        return None;
+    }
+    let idx = ((y - m.my - m.pad) / m.row_h) as usize;
+    if idx < crate::theme::THEMES.len() {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+pub fn theme_menu_contains(g: &Geometry, x: f64, y: f64) -> bool {
+    let m = theme_menu_geom(g);
+    (x >= m.bx && x <= m.bx + m.bw && y >= m.by && y <= m.by + m.bh)
+        || (x >= m.mx && x <= m.mx + m.mw && y >= m.my && y <= m.my + m.mh)
+}
+
+fn draw_theme_switcher(cr: &cairo::Context, g: &Geometry, st: &State) {
+    let t = st.theme.tokens();
+    let u = g.u;
+    let m = theme_menu_geom(g);
+    cr.save().ok();
+
+    // 悬浮按钮：仅鼠标悬停或下拉展开时显示，贴上边框
+    if st.theme_menu_open || st.theme_hover_btn {
+        round_rect(cr, m.bx, m.by - 0.2 * u, m.bw, m.bh + 0.2 * u, 0.7 * u);
+        cr.set_source_rgba(t.bg_start.r, t.bg_start.g, t.bg_start.b, 1.0);
+        cr.fill_preserve().ok();
+        set(cr, t.primary.rgb(), 0.75);
+        cr.set_line_width(0.12 * u);
+        cr.stroke().ok();
+
+        let label = format!("{} ▾", st.theme.name);
+        draw_in_box(
+            cr,
+            &label,
+            m.bx + m.bw / 2.0,
+            m.by - 0.2 * u,
+            m.bh + 0.2 * u,
+            1.3 * u,
+            t.text_primary.rgb(),
+            1.0,
+            pango::Weight::Medium,
+            UI_FONT,
+            0.5,
+        );
+    }
+
+    if st.theme_menu_open {
+        // 下拉浮层：实底确保覆盖下层时钟/日历文字清晰可读
+        round_rect(cr, m.mx, m.my, m.mw, m.mh, 0.9 * u);
+        cr.set_source_rgb(t.bg_start.r, t.bg_start.g, t.bg_start.b);
+        cr.fill().ok();
+        round_rect(cr, m.mx, m.my, m.mw, m.mh, 0.9 * u);
+        cr.set_source_rgba(t.card_bg.r, t.card_bg.g, t.card_bg.b, 1.0);
+        cr.fill().ok();
+
+        for (i, th) in crate::theme::THEMES.iter().enumerate() {
+            let iy = m.my + m.pad + i as f64 * m.row_h;
+            let active = th.id == st.theme.id;
+            let hover = st.theme_menu_hover == i;
+            if active || hover {
+                round_rect(
+                    cr,
+                    m.mx + 0.4 * u,
+                    iy + 0.1 * u,
+                    m.mw - 0.8 * u,
+                    m.row_h - 0.2 * u,
+                    0.5 * u,
+                );
+                set_rgba(
+                    cr,
+                    if active {
+                        t.primary_soft
+                    } else {
+                        t.secondary_soft
+                    },
+                    1.0,
+                );
+                cr.fill().ok();
+            }
+            // 色点预览
+            cr.arc(
+                m.mx + 1.6 * u,
+                iy + m.row_h / 2.0,
+                0.48 * u,
+                0.0,
+                std::f64::consts::TAU,
+            );
+            set(cr, th.tokens().primary.rgb(), 1.0);
+            cr.fill().ok();
+
+            draw_in_box(
+                cr,
+                th.name,
+                m.mx + 2.8 * u,
+                iy,
+                m.row_h,
+                1.55 * u,
+                if active {
+                    t.primary.rgb()
+                } else {
+                    t.text_primary.rgb()
+                },
+                1.0,
+                if active {
+                    pango::Weight::Semibold
+                } else {
+                    pango::Weight::Normal
+                },
+                UI_FONT,
+                0.0,
+            );
+            if active {
+                draw_in_box(
+                    cr,
+                    "✓",
+                    m.mx + m.mw - 2.2 * u,
+                    iy,
+                    m.row_h,
+                    1.5 * u,
+                    t.primary.rgb(),
+                    1.0,
+                    pango::Weight::Bold,
+                    UI_FONT,
+                    0.5,
+                );
+            }
+        }
+        round_rect(cr, m.mx, m.my, m.mw, m.mh, 0.9 * u);
+        set(cr, t.primary.rgb(), 0.65);
+        cr.set_line_width(0.14 * u);
+        cr.stroke().ok();
+    }
+    cr.restore().ok();
 }
 
 pub fn draw(cr: &cairo::Context, w: i32, h: i32, st: &State, bd: &mut Backdrop) {
@@ -825,19 +1067,66 @@ pub fn draw(cr: &cairo::Context, w: i32, h: i32, st: &State, bd: &mut Backdrop) 
     if scale1 {
         let key = scene_key(w, h, st);
         if bd.scene.is_none() || bd.key != Some(key) {
-            bd.scene = build_scene(w, h, st, &mut bd.cal, bd.bg.as_ref());
+            bd.scene = build_scene(w, h, st, &mut bd.cal);
             bd.key = if bd.scene.is_some() { Some(key) } else { None };
         }
         if let Some(s) = &bd.scene {
             cr.set_source_surface(s, 0.0, 0.0).ok();
             cr.paint().ok();
         } else {
-            paint_backdrop(cr, w, h, st.theme_dark, bd.bg.as_ref(), st.cyber);
+            paint_backdrop(cr, w, h, st);
             draw_scene_content(cr, &g, st, &mut bd.cal);
         }
     } else {
-        paint_backdrop(cr, w, h, st.theme_dark, bd.bg.as_ref(), st.cyber);
+        paint_backdrop(cr, w, h, st);
         draw_scene_content(cr, &g, st, &mut bd.cal);
+    }
+
+    // 动态特效呼吸光晕：预烘焙成两张小贴图缓存，每帧只做带透明度贴图（避免逐帧径向渐变光栅化）
+    if st.fx_on {
+        let t = st.theme.tokens();
+        let u = g.u;
+        let build = |col: Rgba| -> Option<cairo::ImageSurface> {
+            let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 128, 128).ok()?;
+            let cc = cairo::Context::new(&surf).ok()?;
+            let rg = cairo::RadialGradient::new(64.0, 64.0, 0.0, 64.0, 64.0, 64.0);
+            rg.add_color_stop_rgba(0.0, col.r, col.g, col.b, 1.0);
+            rg.add_color_stop_rgba(1.0, col.r, col.g, col.b, 0.0);
+            cc.set_source(&rg).ok()?;
+            cc.paint().ok()?;
+            Some(surf)
+        };
+        let need_build = match &bd.fx_aura {
+            Some((tid, _, _)) => tid != st.theme.id,
+            None => true,
+        };
+        if need_build {
+            if let (Some(sa), Some(sb)) = (build(t.primary), build(t.secondary)) {
+                bd.fx_aura = Some((st.theme.id.to_string(), sa, sb));
+            }
+        }
+        if let Some((_, sa, sb)) = &bd.fx_aura {
+            let phase = st.anim * 1.1;
+            for (surf, cx, cy, rad, off) in [
+                (sa, g.rx + 19.95 * u, g.ry + 6.4 * u, 5.9 * u, 0.0),
+                (
+                    sb,
+                    g.rx + 50.0 * u,
+                    g.ry + 5.5 * u,
+                    4.9 * u,
+                    std::f64::consts::PI,
+                ),
+            ] {
+                let amp = (phase + off).sin() * 0.5 + 0.5;
+                let a = 0.03 + 0.09 * amp;
+                cr.save().ok();
+                cr.translate(cx - rad, cy - rad);
+                cr.scale(rad / 64.0, rad / 64.0);
+                cr.set_source_surface(surf, 0.0, 0.0).ok();
+                cr.paint_with_alpha(a).ok();
+                cr.restore().ok();
+            }
+        }
     }
 
     let clip = cr.clip_extents().unwrap_or((0.0, 0.0, w as f64, h as f64));
@@ -848,7 +1137,7 @@ pub fn draw(cr: &cairo::Context, w: i32, h: i32, st: &State, bd: &mut Backdrop) 
     if clip.2 > g.rx && clip.0 < split && clip.3 > g.ry && clip.1 < g.ry + g.rh {
         // 拖动翻月时，日历单独叠加在静态场景之上（静态场景未含日历）
         draw_drag_calendar(cr, &g, st, &mut bd.cal);
-        draw_left_dynamic(cr, &g, st, &bd.cal, &mut bd.clock);
+        draw_left_dynamic(cr, &g, st, &bd.cal);
     }
     if clip.2 > split && clip.0 < g.rx + g.rw && clip.3 > g.ry && clip.1 < g.ry + g.rh {
         draw_indoor_block(cr, &g, st, &mut bd.indoor);
@@ -861,63 +1150,94 @@ pub fn draw(cr: &cairo::Context, w: i32, h: i32, st: &State, bd: &mut Backdrop) 
     {
         draw_big_temp_gradient(cr, &g, st, &mut bd.temp);
     }
-    if st.cyber && clip.2 > g.rx + 40.0 * g.u && clip.0 < g.rx + g.rw {
-        if let Some((rx, ry, rw, rh)) = hourly_line_dirty_rect(&g, st) {
-            if clip.2 > rx as f64
-                && clip.0 < (rx + rw) as f64
-                && clip.3 > ry as f64
-                && clip.1 < (ry + rh) as f64
-            {
-                draw_hourly_line_dynamic(cr, &g, st);
-            }
-        }
-        if let Some((rx, ry, rw, rh)) = day7_lines_dirty_rect(&g, st) {
-            if clip.2 > rx as f64
-                && clip.0 < (rx + rw) as f64
-                && clip.3 > ry as f64
-                && clip.1 < (ry + rh) as f64
-            {
-                draw_day7_lines_dynamic(cr, &g, st);
-            }
-        }
-    }
     cr.restore().ok();
 
+    // 全息幻彩流动光膜覆盖（仅 fx-holo 主题开启特效时）
+    if st.fx_on && st.theme.fx == theme::FxKind::Holo {
+        cr.save().ok();
+        round_rect(cr, g.rx, g.ry, g.rw, (h as f64 - g.ry).max(0.0), 1.2 * g.u);
+        cr.clip();
+        let period = g.rw * 1.6;
+        let shift = (st.anim * 12.0) % period;
+        let grad = cairo::LinearGradient::new(
+            g.rx - shift,
+            g.ry,
+            g.rx - shift + period,
+            g.ry + g.rh * 0.6,
+        );
+        let stops = [
+            (0.0, 0.133, 0.961, 0.898, 0.14),
+            (0.35, 0.753, 0.424, 1.0, 0.16),
+            (0.68, 1.0, 0.310, 0.847, 0.14),
+            (1.0, 0.133, 0.961, 0.898, 0.12),
+        ];
+        for (off, r, gg, b, a) in stops {
+            grad.add_color_stop_rgba(off, r, gg, b, a);
+        }
+        cr.set_source(&grad).ok();
+        cr.paint().ok();
+        cr.restore().ok();
+    }
+
     // 4:3 等屏幕底部剩余空间：智能家居设备布局区（16:9 自动隐藏）
-    crate::ha_ui::draw(cr, w, h, &g, st);
+    // 局部重绘时钟/主温度时不跑整片设备卡绘制
+    if st.ha.detail_socket.is_some() || clip.3 > g.ry + g.rh {
+        crate::ha_ui::draw(cr, w, h, &g, st);
+    }
 
     // 天气特效（雨/雪）盖在最上层，但透明度很低，不影响阅读
     st.effect.draw(cr, st.theme_dark);
 
     if st.cyber {
-        // 保留日历区四角括号（外围霓虹外框已去掉）
-        cr.save().ok();
+        // 四角 HUD 括号：hud1/hud2 双色 + 发光强度外辉光 + 动态呼吸脉冲
+        let t = st.theme.tokens();
+        let pulse = if st.fx_on {
+            0.35 + 0.65 * ((st.anim * 1.4).sin() * 0.5 + 0.5)
+        } else {
+            1.0
+        };
         let len = 2.8 * g.u;
         let off = 1.1 * g.u;
-        cr.set_line_width(0.36 * g.u);
-        let (l, t, b) = (g.rx + off, g.ry + off, g.ry + g.rh - off);
+        let (l, top, b) = (g.rx + off, g.ry + off, g.ry + g.rh - off);
         let col_r = g.rx + 39.9 * g.u - 0.5 * off;
-        let cal_b = b;
-        // 左上 / 日历右下 —— 洋红
-        cr.set_source_rgba(1.0, 0.17, 0.80, 0.90);
-        cr.move_to(l, t + len);
-        cr.line_to(l, t);
-        cr.line_to(l + len, t);
-        cr.move_to(col_r - len, cal_b);
-        cr.line_to(col_r, cal_b);
-        cr.line_to(col_r, cal_b - len);
-        cr.stroke().ok();
-        // 左下 / 时钟右上 —— 霓虹青
-        cr.set_source_rgba(0.0, 0.93, 1.0, 0.90);
-        cr.move_to(l, b - len);
-        cr.line_to(l, b);
-        cr.line_to(l + len, b);
-        cr.move_to(col_r - len, t);
-        cr.line_to(col_r, t);
-        cr.line_to(col_r, t + len);
-        cr.stroke().ok();
+        let paths1 = [
+            (l, top + len, l, top, l + len, top),
+            (col_r - len, b, col_r, b, col_r, b - len),
+        ];
+        let paths2 = [
+            (l, b - len, l, b, l + len, b),
+            (col_r - len, top, col_r, top, col_r, top + len),
+        ];
+        cr.save().ok();
+        cr.set_line_join(cairo::LineJoin::Round);
+        // 外发光晕层
+        for (col, group) in [(t.hud1, paths1), (t.hud2, paths2)] {
+            for (x1, y1, x2, y2, x3, y3) in group {
+                cr.move_to(x1, y1);
+                cr.line_to(x2, y2);
+                cr.line_to(x3, y3);
+            }
+            set(cr, col.rgb(), (0.12 * pulse * glow_k(st)).min(0.45));
+            cr.set_line_width(0.32 * g.u * (0.6 + 1.4 * glow_k(st)));
+            cr.stroke().ok();
+            cr.new_path();
+        }
+        // 主线条
+        cr.set_line_width(0.36 * g.u);
+        for (col, group) in [(t.hud1, paths1), (t.hud2, paths2)] {
+            for (x1, y1, x2, y2, x3, y3) in group {
+                cr.move_to(x1, y1);
+                cr.line_to(x2, y2);
+                cr.line_to(x3, y3);
+            }
+            set(cr, col.rgb(), 0.92 * pulse);
+            cr.stroke().ok();
+            cr.new_path();
+        }
         cr.restore().ok();
     }
+    // 悬浮主题切换按钮与下拉（置顶于所有图层之上）
+    draw_theme_switcher(cr, &g, st);
 }
 
 /// 左栏静态部分：今日信息 + 月历（滚动中的农历文字留给动画帧）
@@ -1029,153 +1349,8 @@ fn draw_left_static(cr: &cairo::Context, g: &Geometry, st: &State, cache: &mut C
     }
 }
 
-/// 赛博 3D 时钟：右下挤出层 + 霓虹描边辉光 + 青白渐变正面；结果缓存为小 surface
-fn draw_clock_3d(
-    cr: &cairo::Context,
-    g: &Geometry,
-    st: &State,
-    slot: &mut Option<ClockCache>,
-    clock_x: f64,
-    clock_y: f64,
-    clock_size: f64,
-) {
-    let pal = palette(st);
-    let text = st.clock.as_str();
-    let scale1 = (cr.matrix().xx() - 1.0).abs() < 0.01;
-    if !scale1 {
-        let l = layout(cr, text, clock_size, pango::Weight::Semibold, MONO_FONT);
-        let (fw, _) = l.pixel_size();
-        if fw <= 0 {
-            return;
-        }
-        let start_x = clock_x - fw as f64 / 2.0;
-        let grad = horizontal_wave_gradient(
-            start_x,
-            start_x + fw as f64,
-            st.anim,
-            0.32,
-            ink(pal.accent),
-            ink(pal.today),
-        );
-        cr.save().ok();
-        cr.move_to(start_x, clock_y);
-        pangocairo::functions::layout_path(cr, &l);
-        set(cr, ink(pal.select), 0.38);
-        cr.set_line_width((clock_size * 0.08).max(2.0));
-        cr.set_line_join(cairo::LineJoin::Round);
-        cr.stroke().ok();
-        cr.move_to(start_x, clock_y);
-        cr.set_source(&grad).ok();
-        show_layout(cr, &l);
-        cr.restore().ok();
-        return;
-    }
-    let key = format!(
-        "{}|{}|{}|{}",
-        st.clock,
-        g.rw.round() as i32,
-        g.rh.round() as i32,
-        clock_size.round() as i32
-    );
-    let rebuild = slot.as_ref().is_none_or(|c| c.key != key);
-    if rebuild {
-        let m = layout(cr, text, clock_size, pango::Weight::Semibold, MONO_FONT);
-        let (fw, fh) = m.pixel_size();
-        if fw <= 0 || fh <= 0 {
-            return;
-        }
-        let depth = clock_size * 0.13;
-        let (dx, dy) = (depth * 0.62, depth * 0.88);
-        let pad = clock_size * 0.32;
-        let sw = (fw as f64 + pad * 2.0 + dx).ceil() as i32;
-        let sh = (fh as f64 + pad * 2.0 + dy).ceil() as i32;
-        let back = cairo::ImageSurface::create(cairo::Format::ARgb32, sw.max(1), sh.max(1));
-        let mask = cairo::ImageSurface::create(cairo::Format::ARgb32, fw, fh);
-        let mut built = false;
-        if let (Ok(back), Ok(mask)) = (back, mask) {
-            if let Ok(cc) = cairo::Context::new(&back) {
-                cc.save().ok();
-                cc.set_operator(cairo::Operator::Source);
-                cc.set_source_rgba(0.0, 0.0, 0.0, 0.0);
-                cc.paint().ok();
-                cc.restore().ok();
-                let l = layout(&cc, text, clock_size, pango::Weight::Semibold, MONO_FONT);
-                let layers = 7;
-                for k in (1..=layers).rev() {
-                    let t = k as f64 / layers as f64;
-                    let u = 1.0 - t;
-                    let oy = pad + dy * t;
-                    let c = (0.04 * (1.0 - u), 0.18 + 0.44 * u, 0.38 + 0.47 * u);
-                    cc.move_to(pad + dx * t, oy);
-                    cc.set_source_rgb(c.0, c.1, c.2);
-                    show_layout(&cc, &l);
-                }
-                // 整段统一的青→洋红描边辉光
-                let glow = cairo::LinearGradient::new(pad, 0.0, pad + fw as f64, 0.0);
-                let (g0, g1) = (ink(pal.accent), ink(pal.today));
-                glow.add_color_stop_rgba(0.0, g0.0, g0.1, g0.2, 0.38);
-                glow.add_color_stop_rgba(1.0, g1.0, g1.1, g1.2, 0.38);
-                cc.set_line_width((clock_size * 0.08).max(2.0));
-                cc.set_line_join(cairo::LineJoin::Round);
-                cc.move_to(pad, pad);
-                pangocairo::functions::layout_path(&cc, &l);
-                cc.set_source(&glow).ok();
-                cc.stroke().ok();
-            }
-            if let Ok(mc) = cairo::Context::new(&mask) {
-                mc.save().ok();
-                mc.set_operator(cairo::Operator::Source);
-                mc.set_source_rgba(0.0, 0.0, 0.0, 0.0);
-                mc.paint().ok();
-                mc.restore().ok();
-                let lm = layout(&mc, text, clock_size, pango::Weight::Semibold, MONO_FONT);
-                mc.set_source_rgb(1.0, 1.0, 1.0);
-                mc.move_to(0.0, 0.0);
-                show_layout(&mc, &lm);
-            }
-            *slot = Some(ClockCache {
-                key,
-                back,
-                mask,
-                face_w: fw as f64,
-                pad,
-            });
-            built = true;
-        }
-        if !built {
-            *slot = None;
-        }
-    }
-    if let Some(c) = slot.as_ref() {
-        let x = clock_x - c.face_w / 2.0 - c.pad;
-        let y = clock_y - c.pad;
-        cr.set_source_surface(&c.back, x, y).ok();
-        cr.paint().ok();
-        let face_x = x + c.pad;
-        let face_y = y + c.pad;
-        let grad = horizontal_wave_gradient(
-            face_x,
-            face_x + c.face_w,
-            st.anim,
-            0.32,
-            ink(pal.accent),
-            ink(pal.today),
-        );
-        cr.save().ok();
-        cr.set_source(&grad).ok();
-        cr.mask_surface(&c.mask, face_x, face_y).ok();
-        cr.restore().ok();
-    }
-}
-
 /// 左栏动态部分：每秒变化的时钟 + 超宽农历跑马灯
-fn draw_left_dynamic(
-    cr: &cairo::Context,
-    g: &Geometry,
-    st: &State,
-    cache: &CalCache,
-    clock_cache: &mut Option<ClockCache>,
-) {
+fn draw_left_dynamic(cr: &cairo::Context, g: &Geometry, st: &State, cache: &CalCache) {
     let pal = palette(st);
     let u = g.u;
     let v = g.v;
@@ -1190,34 +1365,76 @@ fn draw_left_dynamic(
     let clock_lift = 2.44 * v;
     let clock_x = x0 + width / 2.0;
     let clock_y = y0 + 0.5 * v + (time_h - 0.5 * v - clock_size * 1.2) / 2.0 - clock_lift;
-    if pal.cyber && !white_text() {
-        draw_clock_3d(cr, g, st, clock_cache, clock_x, clock_y, clock_size);
+    // 主题时钟：clockText 主字 + clockGlow 外辉光（发光强度可调）；全息主题带流动渐变
+    let clock_weight = pango::Weight::Semibold;
+    let l = layout(cr, &st.clock, clock_size, clock_weight, UI_FONT);
+    let (cw, _) = l.pixel_size();
+    let start_x = clock_x - cw as f64 / 2.0;
+    let breathe = if st.fx_on {
+        0.40 + 1.05 * ((st.anim * 1.3).sin() * 0.5 + 0.5)
     } else {
-        let clock_weight = if white_text() {
-            pango::Weight::Semibold
-        } else {
-            pango::Weight::Normal
-        };
-        if white_text() {
-            // 与主温度一致的一圈柔和外沿阴影（白字模式）
-            let l = layout(cr, &st.clock, clock_size, clock_weight, UI_FONT);
-            let (cw, _) = l.pixel_size();
+        1.0
+    };
+    let gk = glow_k(st) * breathe;
+    cr.save().ok();
+    cr.move_to(start_x, clock_y);
+    pangocairo::functions::layout_path(cr, &l);
+    cr.set_line_join(cairo::LineJoin::Round);
+    set_rgba(cr, pal.t.clock_glow, 0.55);
+    cr.set_line_width((clock_size * 0.12 * gk).max(1.0));
+    cr.stroke().ok();
+    set_rgba(
+        cr,
+        pal.t.clock_glow,
+        (0.55 + 0.45 * breathe.min(1.2)).min(1.0),
+    );
+    cr.set_line_width((clock_size * 0.06 * gk).max(1.0));
+    cr.stroke().ok();
+    cr.restore().ok();
+    if st.theme.fx == theme::FxKind::Holo && st.fx_on {
+        // 全息幻彩时钟：青 -> 紫 -> 粉 -> 青 缓慢流动渐变
+        let span = cw as f64 * 2.0;
+        let shift = (st.anim * 0.06) % (cw as f64);
+        let grad = cairo::LinearGradient::new(start_x - shift, 0.0, start_x - shift + span, 0.0);
+        let stops = [
+            (0.0, 0.549, 0.984, 0.898),
+            (0.18, 0.878, 0.710, 1.0),
+            (0.34, 1.0, 0.588, 0.910),
+            (0.50, 0.549, 0.984, 0.898),
+            (0.68, 0.878, 0.710, 1.0),
+            (0.84, 1.0, 0.588, 0.910),
+            (1.0, 0.549, 0.984, 0.898),
+        ];
+        for (off, r, g, b) in stops {
+            grad.add_color_stop_rgb(off, r, g, b);
+        }
+        cr.save().ok();
+        cr.move_to(start_x, clock_y);
+        cr.set_source(&grad).ok();
+        show_layout(cr, &l);
+        cr.restore().ok();
+    } else {
+        if st.theme.fx == theme::FxKind::Scanlines && st.fx_on {
+            // 夜之城色散描边
             cr.save().ok();
-            cr.move_to(clock_x - cw as f64 / 2.0, clock_y);
+            cr.move_to(start_x + 0.2 * u, clock_y);
             pangocairo::functions::layout_path(cr, &l);
-            set(cr, WHITE, 0.28);
-            cr.set_line_width((clock_size * 0.09).max(2.0));
-            cr.set_line_join(cairo::LineJoin::Round);
+            set_rgba(cr, pal.t.secondary, 0.35);
+            cr.set_line_width((clock_size * 0.025).max(1.0));
+            cr.stroke().ok();
+            cr.move_to(start_x - 0.2 * u, clock_y);
+            pangocairo::functions::layout_path(cr, &l);
+            set_rgba(cr, pal.t.tertiary, 0.35);
             cr.stroke().ok();
             cr.restore().ok();
         }
-        draw_text(
+        draw_text_keep_color(
             cr,
             &st.clock,
             clock_x,
             clock_y,
             clock_size,
-            ink(pal.accent),
+            pal.t.clock_text.rgb(),
             1.0,
             clock_weight,
             UI_FONT,
@@ -1239,6 +1456,8 @@ pub struct CalKey {
     h: i32,
     theme_dark: bool,
     cyber: bool,
+    theme_id: &'static str,
+    glow: theme::GlowLevel,
     /// 正在浏览的月份（翻月后内容不同；同月号跨年也要区分）
     view: (i32, i32),
     /// 真实今天：跨天后今日高亮/今日信息会变
@@ -1275,6 +1494,8 @@ fn cal_key(g: &Geometry, st: &State, view: (i32, i32), selected: Option<&str>) -
         h: g.rh.round() as i32,
         theme_dark: st.theme_dark,
         cyber: st.cyber,
+        theme_id: st.theme.id,
+        glow: st.glow,
         view,
         date: st.date,
         sel: selected.map(str::to_string),
@@ -1356,29 +1577,30 @@ fn draw_calendar(
         x0 + cg.cal_w / 2.0,
         cg.cal_y + (cg.total_h - bgh) / 2.0,
         bg_size,
-        if white_text() {
-            (0.5, 0.5, 0.5)
-        } else {
-            pal.month_bg
-        },
-        if pal.cyber { 0.34 } else { 0.5 },
+        pal.t.watermark.rgb(),
+        pal.t.watermark.a,
         pango::Weight::Bold,
         UI_FONT,
         0.5,
     );
 
-    // 星期表头（周一开始）
+    // 星期表头（周一开始）：周末列保留强调色，与工作日区分
     let wd_size = 1.4 * u;
     for (i, name) in crate::calendar::weekday_cn().iter().enumerate() {
         let cx = x0 + pad + i as f64 * (cg.wd_col + cg.wd_gap) + cg.wd_col / 2.0;
-        draw_text(
+        let wd_color = if i >= 5 {
+            pal.t.weekend.rgb()
+        } else {
+            pal.t.text_secondary.rgb()
+        };
+        draw_text_keep_color(
             cr,
             name,
             cx,
             cg.cal_y + pad + 0.4 * u + (cg.wd_h - 0.8 * u - wd_size * 1.2) / 2.0,
             wd_size,
-            pal.text,
-            if pal.cyber { 0.85 } else { 1.0 },
+            wd_color,
+            1.0,
             pango::Weight::Normal,
             UI_FONT,
             0.5,
@@ -1401,21 +1623,34 @@ fn draw_calendar(
         let inner_h = cell_w - 2.0 * border;
         let day_size = 2.2 * u;
         let lunar_size = 1.5 * u * 0.9;
-        let (color, alpha) = if cell.is_today {
-            (pal.today, 1.0)
+        // 今日/周末与法定节假日按主题语义色区分，普通日期用主文字色
+        let (day_color, lunar_color) = if cell.is_today {
+            (pal.t.text_primary.rgb(), pal.t.text_primary.rgb())
         } else if cell.accent {
-            (pal.accent, 1.0)
+            (pal.t.weekend.rgb(), pal.t.weekend.rgb())
         } else {
-            (pal.text, 1.0)
+            (pal.t.text_primary.rgb(), pal.t.text_secondary.rgb())
         };
         let l_top = cy + border + inner_h * 0.5 + (inner_h * 0.5 - lunar_size * 1.2) / 2.0;
         let (tw, _) = text_size(cr, &cell.lunar, lunar_size, pango::Weight::Normal, UI_FONT);
         let scrolling = tw > inner_w;
 
-        // 选中底色
-        if selected {
+        if cell.is_today {
+            draw_rect_glow(
+                cr,
+                cx + border / 2.0,
+                cy + border / 2.0,
+                cell_w - border,
+                cell_w - border,
+                0.8 * u,
+                pal.t.primary_glow,
+                u * 0.45 * glow_k(st),
+            );
+        }
+        // 今日/选中底色
+        if selected || cell.is_today {
             round_rect(cr, cx, cy, cell_w, cell_w, 0.8 * u);
-            set(cr, pal.select, if pal.cyber { 0.20 } else { 0.12 });
+            set_rgba(cr, pal.t.today_bg, 1.0);
             cr.fill().ok();
         }
         // 今日/选中的边框
@@ -1429,9 +1664,9 @@ fn draw_calendar(
                 0.8 * u,
             );
             if cell.is_today {
-                set(cr, pal.today, 1.0);
+                set(cr, pal.t.primary.rgb(), 1.0);
             } else {
-                set(cr, pal.select, 1.0);
+                set(cr, pal.t.secondary.rgb(), 0.85);
             }
             cr.set_line_width(border);
             cr.stroke().ok();
@@ -1439,14 +1674,14 @@ fn draw_calendar(
 
         // 公历日
         let day_top = cy + border + (inner_h * 0.5 - day_size * 1.2) / 2.0;
-        draw_text(
+        draw_text_keep_color(
             cr,
             &cell.day.to_string(),
             cx + cell_w / 2.0,
             day_top,
             day_size,
-            color,
-            alpha,
+            day_color,
+            1.0,
             pango::Weight::Semibold,
             if pal.cyber { MONO_FONT } else { UI_FONT },
             0.5,
@@ -1462,14 +1697,14 @@ fn draw_calendar(
                 inner_h * 0.5,
             );
             cr.clip();
-            draw_text(
+            draw_text_keep_color(
                 cr,
                 &cell.lunar,
                 cx + cell_w / 2.0,
                 l_top,
                 lunar_size,
-                color,
-                alpha,
+                lunar_color,
+                1.0,
                 pango::Weight::Normal,
                 UI_FONT,
                 0.5,
@@ -1507,12 +1742,13 @@ fn draw_calendar_marquee(
         }
         let inner_w = cg.cell_w - 2.0 * border;
         let inner_h = cg.cell_w - 2.0 * border;
-        let (color, alpha) = if cell.is_today {
-            (pal.today, 1.0)
+        // 今日/周末与法定节假日按主题语义色区分，普通日期用主文字色
+        let (_, lunar_color) = if cell.is_today {
+            (pal.t.text_primary.rgb(), pal.t.text_primary.rgb())
         } else if cell.accent {
-            (pal.accent, 1.0)
+            (pal.t.weekend.rgb(), pal.t.weekend.rgb())
         } else {
-            (pal.text, 1.0)
+            (pal.t.text_primary.rgb(), pal.t.text_secondary.rgb())
         };
         let l_top = cy + border + inner_h * 0.5 + (inner_h * 0.5 - lunar_size * 1.2) / 2.0;
         cr.save().ok();
@@ -1530,14 +1766,14 @@ fn draw_calendar_marquee(
             x -= period;
         }
         while x < cx + border + inner_w {
-            draw_text(
+            draw_text_keep_color(
                 cr,
                 &cell.lunar,
                 x,
                 l_top,
                 lunar_size,
-                color,
-                alpha,
+                lunar_color,
+                1.0,
                 pango::Weight::Normal,
                 UI_FONT,
                 0.0,
@@ -1905,11 +2141,12 @@ fn draw_indoor_block(
     let scale1 = (cr.matrix().xx() - 1.0).abs() < 0.01;
     if scale1 {
         let key = format!(
-            "{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}",
             city,
             it,
             ih,
             label,
+            st.theme.id,
             pal.cyber as u8,
             g.rw.round() as i32,
             g.rh.round() as i32
@@ -2035,7 +2272,6 @@ fn hourly_band_top(g: &Geometry) -> f64 {
 /// - 底部小时 + 天气文字固定一行（贴底留边距）
 /// - 中间全部留给温度折线与节点天气图标
 struct HourlyGeom {
-    n: usize,
     col_w: f64,
     start_x: f64,
     dmin: f64,
@@ -2101,7 +2337,6 @@ fn hourly_geom(g: &Geometry, st: &State) -> Option<HourlyGeom> {
         plot_bottom = mid;
     }
     Some(HourlyGeom {
-        n,
         col_w,
         start_x,
         dmin,
@@ -2137,51 +2372,6 @@ fn hourly_points(hg: &HourlyGeom, w: &crate::weather::Weather) -> Vec<(f64, f64)
             (x, y)
         })
         .collect()
-}
-
-/// 小时折线横向波形渐变（与主温度同节奏）
-/// 横向流动的霓虹双色波形渐变（小时折线 / 7 日折线 / 时钟共用）
-fn horizontal_wave_gradient(
-    x_start: f64,
-    x_end: f64,
-    anim: f64,
-    speed: f64,
-    c1: (f64, f64, f64),
-    c2: (f64, f64, f64),
-) -> cairo::LinearGradient {
-    let width = (x_end - x_start).abs().max(1.0);
-    let period = width * 0.5;
-    let span = period * 3.0;
-    let offset = (anim * period * speed).rem_euclid(period);
-    let start = x_start.min(x_end) - offset;
-    let g = cairo::LinearGradient::new(start, 0.0, start + span, 0.0);
-    let colors = [c1, c2, c1, c2, c1, c2, c1];
-    for (i, c) in colors.iter().enumerate() {
-        g.add_color_stop_rgb(i as f64 / 6.0, c.0, c.1, c.2);
-    }
-    g
-}
-
-/// 三条折线共用：固定屏幕像素速度的横向波形渐变（同向、同速，不随线宽/线长变化）
-fn line_wave_gradient(
-    x_start: f64,
-    x_end: f64,
-    anim: f64,
-    u: f64,
-    c1: (f64, f64, f64),
-    c2: (f64, f64, f64),
-) -> cairo::LinearGradient {
-    let width = (x_end - x_start).abs().max(1.0);
-    let period = width * 0.5;
-    let span = period * 3.0;
-    let offset = (anim * WAVE_LINE_TRAVEL_U * u).rem_euclid(period);
-    let start = x_start.min(x_end) - offset;
-    let g = cairo::LinearGradient::new(start, 0.0, start + span, 0.0);
-    let colors = [c1, c2, c1, c2, c1, c2, c1];
-    for (i, c) in colors.iter().enumerate() {
-        g.add_color_stop_rgb(i as f64 / 6.0, c.0, c.1, c.2);
-    }
-    g
 }
 
 fn hourly_temp_color(pal: &Palette, j: usize) -> (f64, f64, f64) {
@@ -2234,81 +2424,6 @@ fn draw_hourly_point_icons(
             0.5,
         );
     }
-}
-
-/// 赛博小时折线：流动渐变笔迹 + 辉光 + 节点天气图标（动态层逐帧绘制）
-fn draw_hourly_line_dynamic(cr: &cairo::Context, g: &Geometry, st: &State) {
-    let pal = palette(st);
-    if !pal.cyber {
-        return;
-    }
-    let w = match st.weather.as_ref() {
-        Some(w) => w,
-        None => return,
-    };
-    let hg = match hourly_geom(g, st) {
-        Some(h) => h,
-        None => return,
-    };
-    let pts = hourly_points(&hg, w);
-    if pts.is_empty() {
-        return;
-    }
-    cr.save().ok();
-    cr.set_line_cap(cairo::LineCap::Round);
-    cr.set_line_join(cairo::LineJoin::Round);
-    if pts.len() > 1 {
-        cr.new_path();
-        cr.move_to(pts[0].0, pts[0].1);
-        for p in &pts[1..] {
-            cr.line_to(p.0, p.1);
-        }
-        cr.set_line_width(WAVE_LINE_GLOW_U * g.u);
-        set(cr, ink(pal.accent), 0.18);
-        cr.stroke_preserve().ok();
-        let grad = line_wave_gradient(
-            hg.start_x,
-            hg.start_x + hg.col_w * hg.n as f64,
-            if white_text() { 0.0 } else { st.anim },
-            g.u,
-            ink(pal.accent),
-            ink(pal.today),
-        );
-        cr.set_source(&grad).ok();
-        cr.set_line_width(WAVE_LINE_W_U * g.u);
-        cr.stroke().ok();
-    }
-    cr.restore().ok();
-    // 节点不画圆点，改为该小时天气图标（实心，青/洋红交替）
-    draw_hourly_point_icons(cr, &hg, &pts, w, &pal, st);
-}
-
-/// 小时折线动态区域的屏幕脏矩形（供主循环局部重绘）
-pub fn hourly_line_dirty_rect(g: &Geometry, st: &State) -> Option<(i32, i32, i32, i32)> {
-    let w = st.weather.as_ref()?;
-    let hg = hourly_geom(g, st)?;
-    let pts = hourly_points(&hg, w);
-    if pts.is_empty() {
-        return None;
-    }
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for (px, py) in pts {
-        min_x = min_x.min(px);
-        max_x = max_x.max(px);
-        min_y = min_y.min(py);
-        max_y = max_y.max(py);
-    }
-    // 节点上放天气图标，比原来的圆点大一圈，脏矩形留足边距（含辉光）
-    let pad = hg.icon_size * 0.5 + 0.7 * g.u;
-    Some((
-        (min_x - pad) as i32,
-        (min_y - pad) as i32,
-        (max_x - min_x + pad * 2.0) as i32,
-        (max_y - min_y + pad * 2.0) as i32,
-    ))
 }
 
 #[derive(Clone)]
@@ -2511,87 +2626,6 @@ fn draw_day7_point_icons(cr: &cairo::Context, hg: &Day7Geom, pal: &Palette, st: 
             }
         }
     }
-}
-
-/// 7 日双折线动态区域脏矩形
-pub fn day7_lines_dirty_rect(g: &Geometry, st: &State) -> Option<(i32, i32, i32, i32)> {
-    let hg = day7_geom(g, st)?;
-    let first = *hg.centers.first()?;
-    let last = *hg.centers.last()?;
-    let pad_x = hg.icon_size * 0.6 + 0.3 * g.u;
-    let pad_y = hg.icon_size * 0.5 + 0.4 * g.u;
-    let min_x = first.min(last) - pad_x;
-    let max_x = first.max(last) + pad_x;
-    let min_y = hg.y_high_top - pad_y;
-    let max_y = hg.y_low_bot + pad_y;
-    Some((
-        min_x as i32,
-        min_y as i32,
-        (max_x - min_x) as i32,
-        (max_y - min_y) as i32,
-    ))
-}
-
-/// 7 日最高/最低温双折线动态绘制：青↔洋红横向流动渐变 + 节点天气图标
-fn draw_day7_lines_dynamic(cr: &cairo::Context, g: &Geometry, st: &State) {
-    let pal = palette(st);
-    if !pal.cyber {
-        return;
-    }
-    let hg = match day7_geom(g, st) {
-        Some(h) => h,
-        None => return,
-    };
-    if hg.centers.is_empty() {
-        return;
-    }
-    let x_first = hg.centers[0];
-    let x_last = *hg.centers.last().unwrap_or(&x_first);
-    // 两条 7 日折线与小时折线使用同一波形速度与方向
-    let anim = if white_text() { 0.0 } else { st.anim };
-    let (c1, c2) = (ink(pal.accent), ink(pal.today));
-    let grad_high = line_wave_gradient(x_first, x_last, anim, g.u, c1, c2);
-    let grad_low = line_wave_gradient(x_first, x_last, anim, g.u, c1, c2);
-    let draw_series = |vals: &[Option<f64>], grad: &cairo::LinearGradient, high: bool| {
-        let mut has_any = false;
-        let mut prev = false;
-        cr.new_path();
-        for (i, v) in vals.iter().enumerate() {
-            if let Some(t) = v {
-                let x = hg.centers[i];
-                let y = if high {
-                    hg.map_y_high(*t)
-                } else {
-                    hg.map_y_low(*t)
-                };
-                if prev {
-                    cr.line_to(x, y);
-                } else {
-                    cr.move_to(x, y);
-                    prev = true;
-                }
-                has_any = true;
-            } else {
-                prev = false;
-            }
-        }
-        if has_any {
-            cr.save().ok();
-            cr.set_line_cap(cairo::LineCap::Round);
-            cr.set_line_join(cairo::LineJoin::Round);
-            set(cr, ink(pal.select), 0.16);
-            cr.set_line_width(WAVE_LINE_GLOW_U * g.u);
-            cr.stroke_preserve().ok();
-            cr.set_source(grad).ok();
-            cr.set_line_width(WAVE_LINE_W_U * g.u);
-            cr.stroke().ok();
-            cr.restore().ok();
-        }
-    };
-    // 节点不画圆点，改放对应日/夜天气图标
-    draw_series(&hg.lows, &grad_low, false);
-    draw_series(&hg.highs, &grad_high, true);
-    draw_day7_point_icons(cr, &hg, &pal, st);
 }
 
 fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
@@ -2858,23 +2892,39 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
         let ix = x0 + pad_x + i as f64 * (item_w + gap);
         let iy = day7_y + pad_y;
         if pal.cyber {
-            round_rect(cr, ix, iy, item_w, item_h, 1.5 * u);
-            cr.set_source_rgba(0.025, 0.012, 0.085, 0.48);
-            cr.fill().ok();
-            if white_text() {
-                set(cr, WHITE, 0.95);
-            } else {
-                // 卡片边框：上下渐变，第一天（偶数）上=青→下=洋红，次日反转
-                let (top_col, bot_col) = if i.is_multiple_of(2) {
-                    (pal.accent, pal.today)
-                } else {
-                    (pal.today, pal.accent)
-                };
-                let grad = cairo::LinearGradient::new(0.0, iy, 0.0, iy + item_h);
-                grad.add_color_stop_rgba(0.0, top_col.0, top_col.1, top_col.2, 0.55);
-                grad.add_color_stop_rgba(1.0, bot_col.0, bot_col.1, bot_col.2, 0.55);
-                cr.set_source(&grad).ok();
+            let is_today = i == 0;
+            if is_today {
+                draw_rect_glow(
+                    cr,
+                    ix,
+                    iy,
+                    item_w,
+                    item_h,
+                    1.5 * u,
+                    pal.t.primary_glow,
+                    u * 0.45 * glow_k(st),
+                );
             }
+            round_rect(cr, ix, iy, item_w, item_h, 1.5 * u);
+            set_rgba(
+                cr,
+                if is_today {
+                    pal.t.forecast_today_bg
+                } else {
+                    pal.t.forecast_bg
+                },
+                1.0,
+            );
+            cr.fill().ok();
+            set_rgba(
+                cr,
+                if is_today {
+                    pal.t.forecast_today_border
+                } else {
+                    pal.t.forecast_border
+                },
+                1.0,
+            );
             round_rect(cr, ix, iy, item_w, item_h, 1.5 * u);
             cr.set_line_width(0.2 * u);
             cr.stroke().ok();
@@ -2886,11 +2936,9 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
         }
 
         let cx = ix + item_w / 2.0;
-        // 星期/日期/天气三色随天轮换，避免整排都是同一种颜色
-        let swatch = [pal.accent, pal.today, pal.select];
-        let week_color = swatch[i % 3];
-        let date_color = swatch[(i + 1) % 3];
-        let weather_color = swatch[(i + 2) % 3];
+        let week_color = pal.t.text_secondary.rgb();
+        let date_color = pal.t.text_primary.rgb();
+        let weather_color = pal.t.text_secondary.rgb();
         // 卡片内容裁剪到边框内
         cr.save().ok();
         cr.rectangle(ix + ib, iy + ib, iw, ih);
@@ -2950,46 +2998,50 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
         cr.restore().ok();
     }
 
-    // 7 日最高/最低温双折线 + 温度标注（赛博动态折线在动态层绘制）
+    // 7 日最高/最低温双折线 + 温度标注（静态主题色）
     if let Some(hg7) = day7_geom(g, st) {
-        let low_label_color = if pal.cyber { pal.accent } else { WHITE };
-        let high_label_color = if pal.cyber { pal.today } else { WHITE };
-        if !pal.cyber {
-            // 经典模式：静态白色折线 + 节点天气图标
-            let draw_static = |vals: &[Option<f64>], high: bool| {
-                let mut has_any = false;
-                let mut prev = false;
-                cr.new_path();
-                for (i, v) in vals.iter().enumerate() {
-                    if let Some(t) = v {
-                        let x = hg7.centers[i];
-                        let y = if high {
-                            hg7.map_y_high(*t)
-                        } else {
-                            hg7.map_y_low(*t)
-                        };
-                        if prev {
-                            cr.line_to(x, y);
-                        } else {
-                            cr.move_to(x, y);
-                            prev = true;
-                        }
-                        has_any = true;
+        let low_label_color = pal.t.curve_low.rgb();
+        let high_label_color = pal.t.curve_high.rgb();
+        // 静态主题高低温双折线（分别映射到各自温区）+ 节点天气图标
+        cr.save().ok();
+        cr.set_line_cap(cairo::LineCap::Round);
+        cr.set_line_join(cairo::LineJoin::Round);
+        for (vals, high, col) in [
+            (&hg7.lows, false, pal.t.curve_low.rgb()),
+            (&hg7.highs, true, pal.t.curve_high.rgb()),
+        ] {
+            let mut prev = false;
+            cr.new_path();
+            for (i, v) in vals.iter().enumerate() {
+                if i >= hg7.centers.len() {
+                    break;
+                }
+                if let Some(t) = v {
+                    let x = hg7.centers[i];
+                    let y = if high {
+                        hg7.map_y_high(*t)
                     } else {
-                        prev = false;
+                        hg7.map_y_low(*t)
+                    };
+                    if prev {
+                        cr.line_to(x, y);
+                    } else {
+                        cr.move_to(x, y);
+                        prev = true;
                     }
+                } else {
+                    prev = false;
                 }
-                if has_any {
-                    set(cr, WHITE, 1.0);
-                    cr.set_line_width(WAVE_LINE_W_U * u);
-                    cr.stroke().ok();
-                }
-            };
-            draw_static(&hg7.lows, false);
-            draw_static(&hg7.highs, true);
-            // 节点不画圆点，改放对应日/夜天气图标
-            draw_day7_point_icons(cr, &hg7, &pal, st);
+            }
+            cr.set_line_width(WAVE_LINE_GLOW_U * u * glow_k(st));
+            set(cr, col, 0.18);
+            cr.stroke_preserve().ok();
+            cr.set_line_width(WAVE_LINE_W_U * u);
+            set(cr, col, 1.0);
+            cr.stroke().ok();
         }
+        cr.restore().ok();
+        draw_day7_point_icons(cr, &hg7, &pal, st);
         // 上折线（最高温）上方显示温度，下折线（最低温）下方显示温度
         for (i, d) in w.daily.iter().take(7).enumerate() {
             if i >= hg7.centers.len() {
@@ -3049,39 +3101,36 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
         let ix = x0 + z_pad_x + c as f64 * (z_col + z_gap);
         let iy = zo_y + z_pad_top + r as f64 * (z_item_h + z_gap);
         let on = i == st.month.zodiac_current;
-        let alt = if (r + c).is_multiple_of(2) {
-            pal.accent
-        } else {
-            pal.today
-        };
         round_rect(cr, ix, iy, z_col, z_item_h, 0.6 * u);
-        if white_text() {
+        if pal.cyber {
             if on {
-                set(cr, WHITE, 0.20);
+                draw_rect_glow(
+                    cr,
+                    ix,
+                    iy,
+                    z_col,
+                    z_item_h,
+                    0.6 * u,
+                    pal.t.zodiac_active_glow,
+                    u * 0.35 * glow_k(st),
+                );
+                set_rgba(cr, pal.t.zodiac_active_bg, 1.0);
                 cr.fill_preserve().ok();
-                set(cr, WHITE, 0.95);
+                set(cr, pal.t.zodiac_active_border.rgb(), 1.0);
             } else {
-                set(cr, (0.45, 0.45, 0.45), 0.85);
-            }
-        } else if pal.cyber {
-            if on {
-                set(cr, alt, 0.20);
+                set_rgba(cr, pal.t.zodiac_bg, 1.0);
                 cr.fill_preserve().ok();
-                set(cr, alt, 0.95);
-            } else {
-                set(cr, alt, 0.35);
+                set_rgba(cr, pal.t.zodiac_border, 1.0);
             }
         } else {
             set(cr, WHITE, 0.25);
         }
         cr.set_line_width(z_border);
         cr.stroke().ok();
-        let color = if pal.cyber {
-            alt
-        } else if on {
-            pal.accent
+        let color = if on {
+            pal.t.text_primary.rgb()
         } else {
-            pal.text
+            pal.t.text_secondary.rgb()
         };
         let (_, nh) = text_size(cr, zodiac, z_font, pango::Weight::Semibold, UI_FONT);
         draw_text(
@@ -3124,22 +3173,25 @@ fn draw_right_static(cr: &cairo::Context, g: &Geometry, st: &State) {
                 0.5,
             );
         }
-        if !pal.cyber {
-            // 经典主题静态绘制：折线 + 节点天气图标
-            if pts.len() > 1 {
-                cr.new_path();
-                cr.move_to(pts[0].0, pts[0].1);
-                for p in &pts[1..] {
-                    cr.line_to(p.0, p.1);
-                }
-                cr.set_line_cap(cairo::LineCap::Round);
-                cr.set_line_join(cairo::LineJoin::Round);
-                cr.set_line_width(WAVE_LINE_W_U * u);
-                set(cr, WHITE, 1.0);
-                cr.stroke().ok();
+        // 静态主题折线 + 节点天气图标（随静态场景缓存一次绘制）
+        if pts.len() > 1 {
+            cr.save().ok();
+            cr.new_path();
+            cr.move_to(pts[0].0, pts[0].1);
+            for p in &pts[1..] {
+                cr.line_to(p.0, p.1);
             }
-            draw_hourly_point_icons(cr, &hg, &pts, w, &pal, st);
+            cr.set_line_cap(cairo::LineCap::Round);
+            cr.set_line_join(cairo::LineJoin::Round);
+            cr.set_line_width(WAVE_LINE_GLOW_U * u * glow_k(st));
+            set(cr, pal.t.curve_high.rgb(), 0.18);
+            cr.stroke_preserve().ok();
+            cr.set_line_width(WAVE_LINE_W_U * u);
+            set(cr, pal.t.curve_high.rgb(), 1.0);
+            cr.stroke().ok();
+            cr.restore().ok();
         }
+        draw_hourly_point_icons(cr, &hg, &pts, w, &pal, st);
         // 底部：小时 + 天气文字（图标已上移到折线节点），贴底留边距。
         // 连续相同的天气只显示第一列（阴、阴、阴 → 阴、空、空），切换时才显示下一段。
         let mut last_desc = String::new();

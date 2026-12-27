@@ -58,11 +58,6 @@ pub fn config_dir() -> PathBuf {
     p
 }
 
-/// 可选的自定义背景；不存在时用打包内置的背景图
-pub fn background_path() -> PathBuf {
-    config_dir().join("background.jpg")
-}
-
 pub fn net_path() -> PathBuf {
     let mut p = config_dir();
     p.push("network.conf");

@@ -4,12 +4,12 @@ use gtk::pango;
 
 use crate::ha::{self, AcMode, Action, Demo, FanSpeed, HumMode};
 use crate::render::{
-    draw_in_box, palette, round_rect, set, text_size, Geometry, Palette, MONO_FONT, UI_FONT,
+    draw_in_box, draw_rect_glow, palette, round_rect, set, set_rgba, text_size, Geometry, Palette,
+    MONO_FONT, UI_FONT,
 };
 use crate::State;
 
 const WHITE: (f64, f64, f64) = (1.0, 1.0, 1.0);
-const DARK_INK: (f64, f64, f64) = (0.012, 0.02, 0.055);
 
 #[derive(Clone, Copy)]
 struct Rect {
@@ -127,11 +127,20 @@ fn draw_card_bg(
 ) {
     let rad = 0.85 * u;
     if pal.cyber {
-        let bg = cairo::LinearGradient::new(r.x, r.y, r.x, r.y + r.h);
-        bg.add_color_stop_rgba(0.0, 0.036, 0.026, 0.09, 0.74);
-        bg.add_color_stop_rgba(1.0, 0.016, 0.013, 0.055, 0.66);
+        if on {
+            draw_rect_glow(
+                cr,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                rad,
+                pal.t.card_glow_primary,
+                u * 0.35 * pal.glow_k,
+            );
+        }
         round_rect(cr, r.x, r.y, r.w, r.h, rad);
-        cr.set_source(&bg).ok();
+        set_rgba(cr, pal.t.card_bg, 1.0);
         cr.fill().ok();
         round_rect(
             cr,
@@ -142,9 +151,9 @@ fn draw_card_bg(
             rad,
         );
         if on {
-            set(cr, accent, 0.42);
+            set_rgba(cr, pal.t.card_border_primary, 1.0);
         } else {
-            set(cr, WHITE, 0.13);
+            set_rgba(cr, pal.t.card_border_idle, 1.0);
         }
         cr.set_line_width(0.1 * u);
         cr.stroke().ok();
@@ -204,11 +213,7 @@ fn draw_power_pill(
         cr.stroke().ok();
     }
     let ink = if on {
-        if pal.cyber {
-            DARK_INK
-        } else {
-            WHITE
-        }
+        pal.t.btn_ink_primary.rgb()
     } else {
         pal.text
     };
@@ -265,7 +270,7 @@ fn draw_lock_pill(cr: &cairo::Context, r: Rect, accent: (f64, f64, f64), pal: &P
     cr.fill().ok();
     // 锁孔
     cr.arc(cx, body_y + bh * 0.45, s * 0.06, 0.0, std::f64::consts::TAU);
-    set(cr, if pal.cyber { DARK_INK } else { WHITE }, 0.95);
+    set(cr, pal.t.btn_ink_secondary.rgb(), 0.95);
     cr.fill().ok();
 }
 
@@ -283,15 +288,25 @@ fn draw_pill_btn(
     let rad = (r.h * 0.36).min(0.55 * u);
     round_rect(cr, r.x, r.y, r.w, r.h, rad);
     if active {
+        draw_rect_glow(
+            cr,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            rad,
+            pal.t.primary_glow,
+            u * 0.28 * pal.glow_k * alpha,
+        );
         set(cr, accent, 0.2 * alpha);
         cr.fill_preserve().ok();
         set(cr, accent, 0.85 * alpha);
         cr.set_line_width(0.1 * u);
         cr.stroke().ok();
     } else {
-        set(cr, WHITE, 0.04 * alpha);
+        set_rgba(cr, pal.t.ctrl_bg, alpha);
         cr.fill_preserve().ok();
-        set(cr, WHITE, 0.13 * alpha);
+        set_rgba(cr, pal.t.ctrl_border, alpha);
         cr.set_line_width(0.09 * u);
         cr.stroke().ok();
     }
@@ -319,15 +334,15 @@ fn draw_step_btn(
     r: Rect,
     glyph: &str,
     accent: (f64, f64, f64),
-    _pal: &Palette,
+    pal: &Palette,
     u: f64,
     alpha: f64,
 ) {
     let rad = (r.h * 0.32).min(0.55 * u);
     round_rect(cr, r.x, r.y, r.w, r.h, rad);
-    set(cr, WHITE, 0.045 * alpha);
+    set_rgba(cr, pal.t.ctrl_bg, alpha);
     cr.fill_preserve().ok();
-    set(cr, WHITE, 0.18 * alpha);
+    set_rgba(cr, pal.t.ctrl_border, alpha);
     cr.set_line_width(0.09 * u);
     cr.stroke().ok();
     draw_in_box(

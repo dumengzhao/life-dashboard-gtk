@@ -4,7 +4,7 @@ use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu};
 use ksni::{Icon, Tray};
 
-use crate::{Msg, TrayCmd};
+use crate::{theme, Msg, TrayCmd, TrayPrefs};
 
 pub struct LifeTray {
     tx: glib::Sender<Msg>,
@@ -13,6 +13,10 @@ pub struct LifeTray {
     pub manual: bool,
     pub fullscreen: bool,
     pub startup_full: bool,
+    pub theme_id: &'static str,
+    pub glow: theme::GlowLevel,
+    pub fx_on: bool,
+    pub grid_on: bool,
     pub update_label: String,
     pub update_ready: bool,
     pub update_busy: bool,
@@ -122,6 +126,29 @@ impl Tray for LifeTray {
                 ],
                 ..Default::default()
             }),
+            MenuItem::SubMenu(SubMenu {
+                label: "配色主题".into(),
+                submenu: theme::THEMES
+                    .iter()
+                    .map(|t| LifeTray::check(t.name, self.theme_id == t.id, TrayCmd::Theme(t)))
+                    .collect(),
+                ..Default::default()
+            }),
+            MenuItem::SubMenu(SubMenu {
+                label: "发光强度".into(),
+                submenu: [
+                    theme::GlowLevel::Soft,
+                    theme::GlowLevel::Normal,
+                    theme::GlowLevel::High,
+                ]
+                .into_iter()
+                .map(|g| LifeTray::check(g.label(), self.glow == g, TrayCmd::Glow(g)))
+                .collect(),
+                ..Default::default()
+            }),
+            LifeTray::check("动态特效", self.fx_on, TrayCmd::ToggleFx),
+            LifeTray::check("透视网格", self.grid_on, TrayCmd::ToggleGrid),
+            MenuItem::Separator,
             MenuItem::Standard(StandardItem {
                 label: "立即刷新数据".into(),
                 activate: Box::new(|t: &mut Self| t.send(TrayCmd::Refresh)),
@@ -159,20 +186,18 @@ impl Tray for LifeTray {
     }
 }
 
-pub fn spawn(
-    tx: glib::Sender<Msg>,
-    dark: bool,
-    manual: bool,
-    fullscreen: bool,
-    startup_full: bool,
-) -> Option<Handle<LifeTray>> {
+pub fn spawn(tx: glib::Sender<Msg>, p: TrayPrefs) -> Option<Handle<LifeTray>> {
     let tray = LifeTray {
         tx,
         icons: tray_icons(32),
-        dark,
-        manual,
-        fullscreen,
-        startup_full,
+        dark: p.dark,
+        manual: p.manual,
+        fullscreen: p.fullscreen,
+        startup_full: p.startup_full,
+        theme_id: p.theme_id,
+        glow: p.glow,
+        fx_on: p.fx_on,
+        grid_on: p.grid_on,
         update_label: "检查更新".into(),
         update_ready: false,
         update_busy: false,

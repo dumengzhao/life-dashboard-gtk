@@ -7,12 +7,13 @@ mod ha_settings;
 mod ha_ui;
 mod render;
 mod settings;
+mod theme;
 mod tray;
 mod update;
 mod weather;
 
 use gtk::prelude::*;
-use gtk::{gdk, gdk_pixbuf, gio, glib};
+use gtk::{gdk, glib};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -22,28 +23,34 @@ use std::time::{Duration, Instant};
 
 use render::Backdrop;
 
-const ICON_JSON: &str = include_str!("../assets/qweather-icons.json");
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrayPrefs {
+    pub dark: bool,
+    pub manual: bool,
+    pub fullscreen: bool,
+    pub startup_full: bool,
+    pub theme_id: &'static str,
+    pub glow: theme::GlowLevel,
+    pub fx_on: bool,
+    pub grid_on: bool,
+}
 
-fn load_bg() -> Option<gdk_pixbuf::Pixbuf> {
-    // 优先本机自定义背景；不存在时使用内置背景图
-    let bg_path = config::background_path();
-    if bg_path.exists() {
-        if let Ok(data) = std::fs::read(&bg_path) {
-            let bytes = glib::Bytes::from_owned(data);
-            let stream = gio::MemoryInputStream::from_bytes(&bytes);
-            if let Ok(pb) = gdk_pixbuf::Pixbuf::from_stream(&stream, gio::Cancellable::NONE) {
-                return Some(pb);
-            }
-            eprintln!(
-                "[bg] 自定义背景无法解析，改用内置背景: {}",
-                bg_path.display()
-            );
+impl TrayPrefs {
+    fn of(s: &State, fullscreen: bool) -> Self {
+        Self {
+            dark: s.theme_dark,
+            manual: s.manual,
+            fullscreen,
+            startup_full: s.startup_full,
+            theme_id: s.theme.id,
+            glow: s.glow,
+            fx_on: s.fx_on,
+            grid_on: s.grid_on,
         }
     }
-    let bytes = glib::Bytes::from_static(include_bytes!("../assets/bg-blur.jpg"));
-    let stream = gio::MemoryInputStream::from_bytes(&bytes);
-    gdk_pixbuf::Pixbuf::from_stream(&stream, gio::Cancellable::NONE).ok()
 }
+
+const ICON_JSON: &str = include_str!("../assets/qweather-icons.json");
 
 /// 松手后的缓动归位/翻页动画参数（Copy，供定时器与释放事件共享）
 #[derive(Clone, Copy)]
@@ -101,7 +108,18 @@ pub struct State {
     pub upd_ready: bool,
     pub upd_busy: bool,
     pub upd_release: Option<update::Release>,
-    /// 赛博朋克风格（--cyber 预览用）
+    /// 当前配色主题
+    pub theme: &'static theme::Theme,
+    /// 发光强度档位
+    pub glow: theme::GlowLevel,
+    /// 动态特效开关
+    pub fx_on: bool,
+    /// 透视网格开关
+    pub grid_on: bool,
+    pub theme_menu_open: bool,
+    pub theme_menu_hover: usize,
+    pub theme_hover_btn: bool,
+    /// 主题化布局标记（旧经典分支待清理）
     pub cyber: bool,
     /// 全屏雨雪特效（按当前天气自动启用）
     pub effect: effect::Effect,
@@ -132,6 +150,10 @@ pub enum TrayCmd {
     ThemeAuto,
     ThemeLight,
     ThemeDark,
+    Theme(&'static theme::Theme),
+    Glow(theme::GlowLevel),
+    ToggleFx,
+    ToggleGrid,
     Refresh,
     Settings,
     /// 打开智能家居设置（温湿度计选择 + 拖动布局）
@@ -174,6 +196,41 @@ pub enum UptEvent {
     Failed(String),
 }
 
+/// 悬浮主题切换按钮/下拉的点击处理；返回 true 表示已消费该事件
+fn theme_menu_press(
+    st: &Rc<RefCell<State>>,
+    area: &gtk::DrawingArea,
+    g: &render::Geometry,
+    x: f64,
+    y: f64,
+) -> bool {
+    let open = st.borrow().theme_menu_open;
+    if render::theme_menu_hit_button(g, x, y) {
+        let mut s = st.borrow_mut();
+        s.theme_menu_open = !s.theme_menu_open;
+        s.theme_menu_hover = usize::MAX;
+        drop(s);
+        area.queue_draw();
+        return true;
+    }
+    if !open {
+        return false;
+    }
+    if let Some(idx) = render::theme_menu_hit_item(g, x, y) {
+        if let Some(th) = theme::THEMES.get(idx) {
+            let mut s = st.borrow_mut();
+            s.theme = th;
+            s.theme_menu_open = false;
+            s.theme_menu_hover = usize::MAX;
+            save_theme(&s);
+        }
+    } else {
+        st.borrow_mut().theme_menu_open = false;
+    }
+    area.queue_draw();
+    true
+}
+
 fn theme_path() -> std::path::PathBuf {
     let mut p = glib::user_config_dir();
     p.push("life-panel");
@@ -201,16 +258,64 @@ fn save_startup_full(on: bool) {
     let _ = std::fs::write(startup_pref_path(), if on { "1" } else { "0" });
 }
 
-fn load_theme() -> Option<(bool, bool)> {
-    let s = std::fs::read_to_string(theme_path()).ok()?;
-    let mut it = s.split_whitespace();
-    let mode: u8 = it.next()?.parse().ok()?;
-    let manual: u8 = it.next()?.parse().ok()?;
-    Some((mode == 1, manual == 1))
+fn load_theme_prefs() -> (
+    bool,
+    bool,
+    theme::GlowLevel,
+    bool,
+    bool,
+    Option<&'static theme::Theme>,
+) {
+    let Ok(txt) = std::fs::read_to_string(theme_path()) else {
+        return (false, false, theme::GlowLevel::Normal, true, true, None);
+    };
+    let parts: Vec<&str> = txt.split_whitespace().collect();
+    let dark = parts.first().is_some_and(|v| *v == "1");
+    let manual = parts.get(1).is_some_and(|v| *v == "1");
+    let glow = parts
+        .get(3)
+        .map(|g| theme::GlowLevel::from_str(g))
+        .unwrap_or(theme::GlowLevel::Normal);
+    let fx_on = parts.get(4).is_none_or(|v| *v != "0");
+    let grid_on = parts.get(5).is_none_or(|v| *v != "0");
+    let th = parts.get(2).map(|id| theme::by_id(id));
+    (dark, manual, glow, fx_on, grid_on, th)
 }
 
-fn save_theme(dark: bool, manual: bool) {
-    let _ = std::fs::write(theme_path(), format!("{} {}", dark as u8, manual as u8));
+fn save_theme(s: &State) {
+    let _ = std::fs::write(
+        theme_path(),
+        format!(
+            "{} {} {} {} {} {}",
+            s.theme_dark as u8,
+            s.manual as u8,
+            s.theme.id,
+            s.glow.as_str(),
+            s.fx_on as u8,
+            s.grid_on as u8
+        ),
+    );
+}
+
+fn cli_glow(args: &[String]) -> Option<theme::GlowLevel> {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--glow" {
+            return it.next().map(|g| theme::GlowLevel::from_str(g));
+        }
+    }
+    None
+}
+
+/// 命令行 `--theme <id>` 仅覆盖本次运行的主题，不写入配置
+fn cli_theme(args: &[String]) -> Option<&'static theme::Theme> {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--theme" {
+            return it.next().map(|id| theme::by_id(id));
+        }
+    }
+    None
 }
 
 /// fontconfig 里是否已索引该文件（注意 fc-match 对带连字符的家族名不可靠，用 fc-list :file= 判断）
@@ -294,9 +399,12 @@ fn make_state() -> State {
     let now = glib::DateTime::now_local().unwrap();
     let (y, m, d, hh) = (now.year(), now.month(), now.day_of_month(), now.hour());
     let auto_dark = !(6..20).contains(&hh);
-    let (mut dark, manual) = match load_theme() {
-        Some((m0, man)) => (m0, man),
-        None => (auto_dark, false),
+    let has_cfg = std::fs::read_to_string(theme_path()).is_ok();
+    let (ld, lm, glow, fx_on, grid_on, saved_theme) = load_theme_prefs();
+    let (mut dark, manual) = if has_cfg {
+        (ld, lm)
+    } else {
+        (auto_dark, false)
     };
     if !manual {
         dark = auto_dark;
@@ -326,7 +434,15 @@ fn make_state() -> State {
         upd_ready: false,
         upd_busy: false,
         upd_release: None,
-        // 当前阶段强制使用赛博主题；后续再接主题设置（可用 --classic 临时对照）
+        theme: cli_theme(&std::env::args().collect::<Vec<_>>())
+            .or(saved_theme)
+            .unwrap_or(theme::THEMES[0]),
+        glow: cli_glow(&std::env::args().collect::<Vec<_>>()).unwrap_or(glow),
+        fx_on: fx_on && !std::env::args().any(|a| a == "--no-fx"),
+        grid_on,
+        theme_menu_open: std::env::args().any(|a| a == "--theme-menu"),
+        theme_menu_hover: usize::MAX,
+        theme_hover_btn: false,
         cyber: true,
         effect: effect::Effect::new(),
         effect_force: false,
@@ -411,8 +527,6 @@ fn shot(path: &str, w: i32, h: i32, dark: bool, with_data: bool) {
     install_icons_font();
     let mut st = make_state();
     st.theme_dark = dark;
-    st.cyber = !std::env::args().any(|a| a == "--classic");
-    render::set_white_text(!std::env::args().any(|a| a == "--color-text"));
     eprintln!("[shot] state ok");
     if let Some(k) = effect_arg(&std::env::args().collect::<Vec<_>>()) {
         st.effect.set_kind(k);
@@ -438,7 +552,6 @@ fn shot(path: &str, w: i32, h: i32, dark: bool, with_data: bool) {
     let surf = gtk::cairo::ImageSurface::create(gtk::cairo::Format::Rgb24, w, h).unwrap();
     let cr = gtk::cairo::Context::new(&surf).unwrap();
     let mut bd = Backdrop::new();
-    bd.set_source(load_bg());
     render::draw(&cr, w, h, &st, &mut bd);
     drop(cr);
     eprintln!("[shot] render done");
@@ -580,26 +693,26 @@ fn dump() {
     println!("time offset: {:?} ms", weather::sync_time());
 }
 
-/// 把当前 主题/全屏 状态推给托盘（菜单里的勾选与文案跟着变）
+/// 把当前 主题/发光/特效/全屏 状态推给托盘（菜单里的勾选跟着变）
 fn sync_tray(
     handle: &Rc<OnceCell<ksni::blocking::Handle<tray::LifeTray>>>,
-    last: &Rc<Cell<(bool, bool, bool, bool)>>,
-    dark: bool,
-    manual: bool,
-    fullscreen: bool,
-    startup_full: bool,
+    last: &Rc<Cell<TrayPrefs>>,
+    prefs: TrayPrefs,
 ) {
-    let cur = (dark, manual, fullscreen, startup_full);
-    if last.get() == cur {
+    if last.get() == prefs {
         return;
     }
-    last.set(cur);
+    last.set(prefs);
     if let Some(h) = handle.get() {
         h.update(|t| {
-            t.dark = dark;
-            t.manual = manual;
-            t.fullscreen = fullscreen;
-            t.startup_full = startup_full;
+            t.dark = prefs.dark;
+            t.manual = prefs.manual;
+            t.fullscreen = prefs.fullscreen;
+            t.startup_full = prefs.startup_full;
+            t.theme_id = prefs.theme_id;
+            t.glow = prefs.glow;
+            t.fx_on = prefs.fx_on;
+            t.grid_on = prefs.grid_on;
         });
     }
 }
@@ -1719,7 +1832,7 @@ fn tick(
     st: &Rc<RefCell<State>>,
     area: &gtk::DrawingArea,
     tray_h: &Rc<OnceCell<ksni::blocking::Handle<tray::LifeTray>>>,
-    tray_last: &Rc<Cell<(bool, bool, bool, bool)>>,
+    tray_last: &Rc<Cell<TrayPrefs>>,
     fs: &Rc<Cell<bool>>,
 ) {
     let mut s = st.borrow_mut();
@@ -1750,12 +1863,12 @@ fn tick(
     if !s.manual {
         if s.theme_dark != want_dark {
             s.theme_dark = want_dark;
-            save_theme(want_dark, false);
+            save_theme(&s);
         }
     } else if desired != s.prev_auto {
         s.manual = false;
         s.theme_dark = want_dark;
-        save_theme(want_dark, false);
+        save_theme(&s);
     }
     s.prev_auto = desired;
 
@@ -1768,7 +1881,7 @@ fn tick(
     let g = render::geometry(alloc.width(), alloc.height());
     s.needs_anim = render::needs_anim(&g, &s);
 
-    let (dark, manual, startup_full) = (s.theme_dark, s.manual, s.startup_full);
+    let prefs = TrayPrefs::of(&s, fs.get());
     let needs_anim = s.needs_anim;
     drop(s);
     if std::env::var_os("LIFE_DEBUG").is_some() {
@@ -1783,7 +1896,7 @@ fn tick(
             needs_anim
         );
     }
-    sync_tray(tray_h, tray_last, dark, manual, fs.get(), startup_full);
+    sync_tray(tray_h, tray_last, prefs);
     if area.is_mapped() {
         area.queue_draw();
     }
@@ -1794,7 +1907,7 @@ fn schedule_tick(
     st: Rc<RefCell<State>>,
     area: gtk::DrawingArea,
     tray_h: Rc<OnceCell<ksni::blocking::Handle<tray::LifeTray>>>,
-    tray_last: Rc<Cell<(bool, bool, bool, bool)>>,
+    tray_last: Rc<Cell<TrayPrefs>>,
     fs: Rc<Cell<bool>>,
 ) {
     let delay = (1000 - weather::now_ms() % 1000).clamp(1, 1000) as u64;
@@ -1876,10 +1989,6 @@ fn main() {
 
     eprintln!("[boot] life-panel {}", update::current_version());
     let st = Rc::new(RefCell::new(make_state()));
-    if args.iter().any(|a| a == "--classic") {
-        st.borrow_mut().cyber = false;
-    }
-    render::set_white_text(!args.iter().any(|a| a == "--color-text"));
     // 强制天气特效（测试/截图用）：--effect rain|snow|sleet
     if let Some(kind) = effect_arg(&args) {
         let mut s = st.borrow_mut();
@@ -1916,6 +2025,7 @@ fn main() {
         gdk::EventMask::BUTTON_PRESS_MASK
             | gdk::EventMask::BUTTON_MOTION_MASK
             | gdk::EventMask::POINTER_MOTION_MASK
+            | gdk::EventMask::LEAVE_NOTIFY_MASK
             | gdk::EventMask::BUTTON_RELEASE_MASK
             | gdk::EventMask::TOUCH_MASK
             | gdk::EventMask::KEY_PRESS_MASK,
@@ -2085,12 +2195,10 @@ fn main() {
         });
     }
 
-    let mut bd0 = Backdrop::new();
-    bd0.set_source(load_bg());
+    let bd0 = Backdrop::new();
     let bd = Rc::new(RefCell::new(bd0));
     let tray_h: Rc<OnceCell<ksni::blocking::Handle<tray::LifeTray>>> = Rc::new(OnceCell::new());
-    let tray_last: Rc<Cell<(bool, bool, bool, bool)>> =
-        Rc::new(Cell::new((false, false, false, false)));
+    let tray_last: Rc<Cell<TrayPrefs>> = Rc::new(Cell::new(TrayPrefs::of(&st.borrow(), fs.get())));
     let upd_last: Rc<RefCell<(String, bool, bool)>> =
         Rc::new(RefCell::new((String::new(), false, false)));
 
@@ -2122,13 +2230,22 @@ fn main() {
             let (w, h) = (alloc.width(), alloc.height());
             let g = render::geometry(w, h);
 
+            // 悬浮主题切换按钮/下拉优先于时钟全屏热区
+            if ev.button() == 1 && theme_menu_press(&st_press, area, &g, x, y) {
+                return glib::Propagation::Stop;
+            }
+            if st_press.borrow().theme_menu_open {
+                st_press.borrow_mut().theme_menu_open = false;
+                area.queue_draw();
+                return glib::Propagation::Stop;
+            }
+
             // 左上角 20x20 隐形热区：手动切换昼夜
             if x < 20.0 && y < 20.0 {
                 let mut s = st_press.borrow_mut();
                 s.theme_dark = !s.theme_dark;
                 s.manual = true;
-                let dark = s.theme_dark;
-                save_theme(dark, true);
+                save_theme(&s);
                 area.queue_draw();
                 return glib::Propagation::Stop;
             }
@@ -2161,6 +2278,31 @@ fn main() {
             let alloc = area.allocation();
             let (w, h) = (alloc.width(), alloc.height());
             let g = render::geometry(w, h);
+            {
+                let in_btn_zone = render::theme_menu_hit_btn_zone(&g, x, y);
+                let menu_open = stm.borrow().theme_menu_open;
+                let mut changed = false;
+                {
+                    let mut s = stm.borrow_mut();
+                    if s.theme_hover_btn != in_btn_zone {
+                        s.theme_hover_btn = in_btn_zone;
+                        changed = true;
+                    }
+                    if menu_open {
+                        let hov = render::theme_menu_hit_item(&g, x, y).unwrap_or(usize::MAX);
+                        if s.theme_menu_hover != hov {
+                            s.theme_menu_hover = hov;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    area.queue_draw();
+                }
+                if menu_open && (in_btn_zone || render::theme_menu_contains(&g, x, y)) {
+                    return glib::Propagation::Stop;
+                }
+            }
             if calendar_motion(&stm, area, &g, x, y) {
                 return glib::Propagation::Stop;
             }
@@ -2169,6 +2311,20 @@ fn main() {
             }
             glib::Propagation::Proceed
         });
+
+        // 鼠标离开窗口时隐藏悬浮主题按钮（下拉展开时仍保留按钮用于关闭）
+        {
+            let st_leave = st.clone();
+            area.connect_leave_notify_event(move |area, _| {
+                let mut s = st_leave.borrow_mut();
+                if s.theme_hover_btn {
+                    s.theme_hover_btn = false;
+                    drop(s);
+                    area.queue_draw();
+                }
+                glib::Propagation::Proceed
+            });
+        }
 
         // 松手结算：日历拖动切换月份，或智能家居页切换/卡片点击
         let stm2 = st.clone();
@@ -2215,6 +2371,9 @@ fn main() {
                 gdk::EventType::TouchBegin => {
                     // 多指：只跟踪第一根落在日历/智能家居区的手指
                     if touch_active.get() {
+                        return glib::Propagation::Stop;
+                    }
+                    if theme_menu_press(&st_touch, area, &g, x, y) {
                         return glib::Propagation::Stop;
                     }
                     if calendar_press(&st_touch, &auto_ret_touch, &g, x, y) {
@@ -2289,8 +2448,15 @@ fn main() {
     {
         let window3 = window.clone();
         let fs3 = fs.clone();
+        let st_esc = st.clone();
+        let area_esc = area.clone();
         window.connect_key_press_event(move |_, ev| {
             if let Some(k) = ev.keyval().name().map(|n| n.to_string()) {
+                if k == "Escape" && st_esc.borrow().theme_menu_open {
+                    st_esc.borrow_mut().theme_menu_open = false;
+                    area_esc.queue_draw();
+                    return glib::Propagation::Stop;
+                }
                 if k == "Escape" && fs3.get() {
                     exit_to_window(&window3, &fs3);
                 } else if k == "F11" {
@@ -2711,17 +2877,33 @@ fn main() {
                         let hh = now_local(s.offset_ms).hour();
                         s.manual = false;
                         s.theme_dark = !(6..20).contains(&hh);
-                        save_theme(s.theme_dark, false);
+                        save_theme(&s);
                     }
                     TrayCmd::ThemeLight => {
                         s.manual = true;
                         s.theme_dark = false;
-                        save_theme(false, true);
+                        save_theme(&s);
                     }
                     TrayCmd::ThemeDark => {
                         s.manual = true;
                         s.theme_dark = true;
-                        save_theme(true, true);
+                        save_theme(&s);
+                    }
+                    TrayCmd::Theme(t) => {
+                        s.theme = t;
+                        save_theme(&s);
+                    }
+                    TrayCmd::Glow(g) => {
+                        s.glow = g;
+                        save_theme(&s);
+                    }
+                    TrayCmd::ToggleFx => {
+                        s.fx_on = !s.fx_on;
+                        save_theme(&s);
+                    }
+                    TrayCmd::ToggleGrid => {
+                        s.grid_on = !s.grid_on;
+                        save_theme(&s);
                     }
                     TrayCmd::Refresh => {
                         if !weather::configured(&s.net) {
@@ -2795,7 +2977,7 @@ fn main() {
                     }
                 },
             }
-            let (dark, manual, startup_full) = (s.theme_dark, s.manual, s.startup_full);
+            let prefs = TrayPrefs::of(&s, fs4.get());
             let (upd_label, upd_ready, upd_busy) = (s.upd_label.clone(), s.upd_ready, s.upd_busy);
             drop(s);
             if want_settings {
@@ -2820,7 +3002,7 @@ fn main() {
                     ha_settings_token.as_deref(),
                 );
             }
-            sync_tray(&tray_h4, &tray_last4, dark, manual, fs4.get(), startup_full);
+            sync_tray(&tray_h4, &tray_last4, prefs);
             sync_tray_update(&tray_h4, &upd_last4, &upd_label, upd_ready, upd_busy);
             area2.queue_draw();
             glib::ControlFlow::Continue
@@ -2829,14 +3011,11 @@ fn main() {
 
     // ---- 托盘（--no-tray 可关掉，省 ~20 MB） ----
     if !args.iter().any(|a| a == "--no-tray") {
-        let (dark, manual, startup_full) = {
-            let s = st.borrow();
-            (s.theme_dark, s.manual, s.startup_full)
-        };
-        if let Some(h) = tray::spawn(tx.clone(), dark, manual, fs.get(), startup_full) {
+        let prefs = TrayPrefs::of(&st.borrow(), fs.get());
+        if let Some(h) = tray::spawn(tx.clone(), prefs) {
             tray_ok.set(true);
             let _ = tray_h.set(h);
-            tray_last.set((dark, manual, fs.get(), startup_full));
+            tray_last.set(prefs);
         }
     }
 
@@ -2868,9 +3047,12 @@ fn main() {
                         s.anim += ANIM_STEP;
                     }
                     1
-                } else if s.cyber {
+                } else if s.fx_on && s.theme.fx == theme::FxKind::Holo {
                     s.anim += ANIM_STEP;
-                    3
+                    1
+                } else if s.fx_on {
+                    s.anim += ANIM_STEP;
+                    4
                 } else if s.needs_anim {
                     s.anim += ANIM_STEP;
                     2
@@ -2890,17 +3072,10 @@ fn main() {
                         g.rh as i32,
                     );
                 }
-                3 => {
+                4 => {
                     let a = area.allocation();
                     let g = render::geometry(a.width(), a.height());
-                    let (need_marquee, chart_rect, day7_rect) = {
-                        let s = st.borrow();
-                        (
-                            s.needs_anim,
-                            render::hourly_line_dirty_rect(&g, &s),
-                            render::day7_lines_dirty_rect(&g, &s),
-                        )
-                    };
+                    let need_marquee = st.borrow().needs_anim;
                     if need_marquee {
                         area.queue_draw_area(
                             g.rx as i32,
@@ -2909,27 +3084,30 @@ fn main() {
                             g.rh as i32,
                         );
                     } else {
-                        // 时钟整体渐变：只重绘左栏上部时钟区域
+                        // 时钟与光晕区（底部控制在 12.4u 内，与光晕半径匹配）
                         area.queue_draw_area(
                             g.rx as i32,
                             g.ry as i32,
                             (39.9 * g.u) as i32 + 2,
-                            (24.0 * g.v) as i32 + 2,
+                            (12.4 * g.u) as i32 + 2,
+                        );
+                        // 底部两枚 HUD 角标小块区域
+                        let by = (g.ry + g.rh - 5.0 * g.u) as i32;
+                        let bh = (5.0 * g.u) as i32 + 2;
+                        area.queue_draw_area(g.rx as i32, by, (5.0 * g.u) as i32 + 2, bh);
+                        area.queue_draw_area(
+                            (g.rx + 39.9 * g.u - 5.0 * g.u) as i32,
+                            by,
+                            (5.0 * g.u) as i32 + 2,
+                            bh,
                         );
                     }
-                    // 只重绘主温度与小时折线所在区域，不整窗刷新
                     area.queue_draw_area(
-                        (g.rx + 40.0 * g.u) as i32,
+                        (g.rx + 40.3 * g.u) as i32,
                         g.ry as i32,
-                        (32.0 * g.u) as i32 + 2,
-                        (20.4 * g.v) as i32 + 2,
+                        (26.0 * g.u) as i32 + 2,
+                        (10.9 * g.u) as i32 + 2,
                     );
-                    if let Some((x, y, wd, ht)) = chart_rect {
-                        area.queue_draw_area(x, y, wd, ht);
-                    }
-                    if let Some((x, y, wd, ht)) = day7_rect {
-                        area.queue_draw_area(x, y, wd, ht);
-                    }
                 }
                 _ => {}
             }
